@@ -21,7 +21,15 @@ struct Rotation {
     std::uint8_t quarter_turns{};
 };
 
+struct Point2 { double x{}; double y{}; };
+struct Rect2 { double x{}; double y{}; double width{}; double height{}; };
+
 [[nodiscard]] std::optional<FrameDescriptor> validate_frame(FrameDescriptor frame) noexcept;
+// Map a click from a bottom-left-origin aspect-fit viewport to normalized, unrotated source coordinates.
+[[nodiscard]] std::optional<Point2> source_anchor_from_aspect_fit(Point2 click, Rect2 viewport,
+    std::uint32_t source_width, std::uint32_t source_height, Rotation rotation) noexcept;
+[[nodiscard]] Point2 source_to_display(Point2 source, Rotation rotation) noexcept;
+[[nodiscard]] Rect2 centered_zoom_crop(Point2 source_anchor, Rotation rotation) noexcept;
 [[nodiscard]] constexpr std::uint32_t display_width(FrameDescriptor frame, Rotation rotation) noexcept {
     return rotation.quarter_turns % 2 == 0 ? frame.width : frame.height;
 }

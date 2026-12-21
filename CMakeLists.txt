@@ -3,7 +3,7 @@ project(dit_studio LANGUAGES CXX)
 
 include(CTest)
 
-add_library(dit_core src/frame_contract.cpp)
+add_library(dit_core src/frame_contract.cpp src/scope_tools.cpp)
 target_compile_features(dit_core PUBLIC cxx_std_20)
 target_include_directories(dit_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(dit_core PROPERTIES CXX_EXTENSIONS OFF)
@@ -25,5 +25,5 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_BINARY_DIR}/Info.plist
     )
     target_compile_options(dit_macos_probe PRIVATE -fobjc-arc)
-    target_link_libraries(dit_macos_probe PRIVATE "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework QuartzCore")
+    target_link_libraries(dit_macos_probe PRIVATE dit_core "-framework AppKit" "-framework AVFoundation" "-framework CoreImage" "-framework CoreMedia" "-framework CoreVideo" "-framework ImageIO" "-framework QuartzCore")
 endif()
