@@ -16,9 +16,14 @@ endif()
 
 if(APPLE)
     enable_language(OBJCXX)
+    configure_file(src/Info.plist.in ${CMAKE_CURRENT_BINARY_DIR}/Info.plist @ONLY)
     add_executable(dit_macos_probe MACOSX_BUNDLE src/macos_probe.mm)
     target_compile_features(dit_macos_probe PRIVATE cxx_std_20)
-    set_target_properties(dit_macos_probe PROPERTIES OBJCXX_EXTENSIONS OFF)
+    set_target_properties(dit_macos_probe PROPERTIES
+        OBJCXX_EXTENSIONS OFF
+        MACOSX_BUNDLE_GUI_IDENTIFIER studio.dit.prototype
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_BINARY_DIR}/Info.plist
+    )
     target_compile_options(dit_macos_probe PRIVATE -fobjc-arc)
-    target_link_libraries(dit_macos_probe PRIVATE "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia")
+    target_link_libraries(dit_macos_probe PRIVATE "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework QuartzCore")
 endif()
