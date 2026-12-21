@@ -13,21 +13,44 @@
 
 @protocol DITCellInteractionDelegate <NSObject>
 - (void)cell:(NSUInteger)index clickedAtPoint:(NSPoint)point;
+- (void)cell:(NSUInteger)index pressBeganAtPoint:(NSPoint)point;
+- (void)cellPressEnded:(NSUInteger)index;
 - (void)cell:(NSUInteger)index doubleClickedAt:(NSPoint)point;
 - (void)cell:(NSUInteger)index zoomWheel:(CGFloat)delta at:(NSPoint)point;
 - (void)cell:(NSUInteger)index panBy:(NSPoint)delta;
 - (NSMenu *)cell:(NSUInteger)index toolMenuForEvent:(NSEvent *)event;
 - (void)cell:(NSUInteger)sourceIndex draggedTo:(NSUInteger)destinationIndex;
+- (BOOL)cell:(NSUInteger)index dropReferenceURL:(NSURL *)url;
 @end
 
-@interface DITCellView : NSView
+@interface DITCellView : NSView <NSDraggingDestination>
 @property(nonatomic, weak) id<DITCellInteractionDelegate> interactionDelegate;
 @property(nonatomic) NSUInteger cellIndex;
+@property(nonatomic) NSTimeInterval lastClickTime;
+@property(nonatomic) NSPoint lastClickPoint;
 @end
 @implementation DITCellView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    return self;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard *pasteboard = sender.draggingPasteboard;
+    if (![pasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL]]) return NSDragOperationNone;
+    NSURL *url = [NSURL URLFromPasteboard:pasteboard];
+    return (url && url.isFileURL) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSURL *url = [NSURL URLFromPasteboard:sender.draggingPasteboard];
+    if (!url || !url.isFileURL) return NO;
+    return [self.interactionDelegate cell:self.cellIndex dropReferenceURL:url];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (void)mouseDown:(NSEvent *)event {
     NSPoint start = event.locationInWindow;
+    NSPoint point = [self convertPoint:start fromView:nil];
+    [self.interactionDelegate cell:self.cellIndex pressBeganAtPoint:point];
     BOOL dragged = NO;
     NSEvent *next = event;
     while (next.type != NSEventTypeLeftMouseUp) {
@@ -37,15 +60,26 @@
         CGFloat dx = next.locationInWindow.x - start.x, dy = next.locationInWindow.y - start.y;
         if (dx * dx + dy * dy > 25.0) dragged = YES;
     }
+    [self.interactionDelegate cellPressEnded:self.cellIndex];
     if (dragged && next) {
+        self.lastClickTime = 0;
         NSView *hit = [self.window.contentView hitTest:next.locationInWindow];
         if ([hit isKindOfClass:DITCellView.class])
             [self.interactionDelegate cell:self.cellIndex draggedTo:((DITCellView *)hit).cellIndex];
         return;
     }
-    NSPoint point = [self convertPoint:start fromView:nil];
-    if (event.clickCount >= 2) [self.interactionDelegate cell:self.cellIndex doubleClickedAt:point];
-    else [self.interactionDelegate cell:self.cellIndex clickedAtPoint:point];
+    NSTimeInterval elapsed = event.timestamp - self.lastClickTime;
+    CGFloat dx = start.x - self.lastClickPoint.x, dy = start.y - self.lastClickPoint.y;
+    BOOL isDoubleClick = event.clickCount >= 2 && self.lastClickTime > 0 &&
+        elapsed >= 0 && elapsed <= [NSEvent doubleClickInterval] && dx * dx + dy * dy <= 36.0;
+    if (isDoubleClick) {
+        self.lastClickTime = 0;
+        [self.interactionDelegate cell:self.cellIndex doubleClickedAt:point];
+    } else {
+        self.lastClickTime = event.timestamp;
+        self.lastClickPoint = start;
+        [self.interactionDelegate cell:self.cellIndex clickedAtPoint:point];
+    }
 }
 - (void)scrollWheel:(NSEvent *)event {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
@@ -98,6 +132,17 @@
 @property(nonatomic) NSUInteger toolSettingsCellIndex;
 @property(nonatomic) NSInteger toolSettingsMode;
 @property(nonatomic, strong) NSMutableArray<NSButton *> *cellSettingsButtons;
+@property(nonatomic, strong) NSMutableArray *cellReferenceImages;
+@property(nonatomic, strong) NSMutableArray *cellReferenceKeys;
+@property(nonatomic, strong) NSMutableArray<NSDictionary *> *referenceLibrary;
+@property(nonatomic, strong) NSPopover *referenceLibraryPopover;
+@property(nonatomic) NSUInteger referenceLibraryCellIndex;
+@property(nonatomic, strong) NSImage *heldReferenceImage;
+@property(nonatomic) uint64_t feedGeneration;
+@property(nonatomic, strong) dispatch_queue_t renderQueue;
+@property(nonatomic, strong) NSMutableArray<NSArray<NSButton *> *> *cellReferenceButtons;
+@property(nonatomic, strong) NSMutableArray<CATextLayer *> *cellReferenceHints;
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *pendingReferenceCaptures;
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *cellZoomScales;
 @property(nonatomic, strong) NSMutableArray<NSValue *> *cellZoomOffsets;
 @property(nonatomic, strong) NSMutableArray<NSValue *> *cellZoomBaseCenters;
@@ -157,12 +202,113 @@
 - (void)closeToolSettings;
 - (void)toolSettingChanged:(NSSlider *)sender;
 - (void)updateCellSettingsButton:(NSUInteger)index;
+- (void)updateCellReferenceControls:(NSUInteger)index;
+- (BOOL)referenceAspectForCell:(NSUInteger)index width:(CGFloat *)outWidth height:(CGFloat *)outHeight;
+- (void)showReferenceError:(NSString *)message;
+- (void)addReferenceToLibrary:(NSImage *)image name:(NSString *)name key:(NSString *)key;
+- (void)showReferenceLibraryButton:(NSButton *)sender;
+- (void)showReferenceLibraryForCell:(NSUInteger)index relativeToRect:(NSRect)rect ofView:(NSView *)view preferredEdge:(NSRectEdge)edge;
+- (void)selectReferenceFromLibraryButton:(NSButton *)sender;
+- (void)applyReferenceLibraryEntry:(NSDictionary *)entry toCell:(NSUInteger)index;
+- (void)deleteCurrentReferenceButton:(NSButton *)sender;
+- (void)deleteCurrentReferenceMenu:(NSMenuItem *)sender;
+- (void)deleteCurrentReferenceForCell:(NSUInteger)index;
+- (void)finishDeleteCurrentReferenceForCell:(NSUInteger)index libraryIndex:(NSInteger)libraryIndex key:(NSString *)key;
+- (void)openReferenceForCell:(NSUInteger)index;
+- (BOOL)loadReferenceURL:(NSURL *)url forCell:(NSUInteger)index;
+- (void)captureReferenceForCell:(NSUInteger)index;
+- (void)clearReferenceForCell:(NSUInteger)index;
+- (void)openReferenceButton:(NSButton *)sender;
+- (void)captureReferenceButton:(NSButton *)sender;
+- (void)clearReferenceButton:(NSButton *)sender;
+- (void)openReferenceMenu:(NSMenuItem *)sender;
+- (void)captureReferenceMenu:(NSMenuItem *)sender;
+- (void)clearReferenceMenu:(NSMenuItem *)sender;
+- (CIImage *)ciImageForReferenceImage:(NSImage *)image;
+- (void)renderInputImage:(CIImage *)sourceImage applyRangeAndLut:(BOOL)applyRangeAndLut allowCapture:(BOOL)allowCapture forceScopes:(BOOL)forceScopes;
+- (void)beginReferenceFeedForCell:(NSUInteger)index;
+- (void)endReferenceFeed;
 - (void)resetLatestCellImages;
 @end
 
 static NSArray<NSString *> *DITToolTitles(void) {
-    return @[@"Live preview", @"False color", @"Skin tone", @"Saturation map", @"Vectorscope", @"RGB parade"];
+    return @[@"Live preview", @"False color", @"Skin tone", @"Saturation map", @"Vectorscope", @"RGB parade", @"Референс"];
 }
+
+static NSButton *DITMakeReferenceButton(NSString *symbol, NSString *fallbackTitle, NSString *tooltip,
+    id target, SEL action, NSInteger tag) {
+    NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 26, 22)];
+    button.bordered = NO;
+    button.controlSize = NSControlSizeSmall;
+    button.target = target;
+    button.action = action;
+    button.tag = tag;
+    button.toolTip = tooltip;
+    button.wantsLayer = YES;
+    button.layer.backgroundColor = [NSColor colorWithWhite:0.02 alpha:0.72].CGColor;
+    button.layer.cornerRadius = 5.0;
+    button.layer.borderWidth = 0.5;
+    button.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    button.layer.masksToBounds = YES;
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tooltip];
+    if (image) {
+        button.image = image;
+        button.imagePosition = NSImageOnly;
+        button.imageScaling = NSImageScaleProportionallyDown;
+        button.contentTintColor = NSColor.whiteColor;
+    } else {
+        button.attributedTitle = [[NSAttributedString alloc] initWithString:fallbackTitle attributes:@{
+            NSForegroundColorAttributeName: NSColor.whiteColor,
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium]
+        }];
+    }
+    button.hidden = YES;
+    return button;
+}
+
+static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
+    if (!image || size.width <= 0 || size.height <= 0) return nil;
+    const CGFloat backingScale = 2.0;
+    const NSInteger pixelsWide = (NSInteger)std::lround(size.width * backingScale);
+    const NSInteger pixelsHigh = (NSInteger)std::lround(size.height * backingScale);
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:pixelsWide pixelsHigh:pixelsHigh
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    if (!rep) return nil;
+    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (!context) return nil;
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:context];
+    [[NSColor colorWithWhite:0.08 alpha:1.0] setFill];
+    NSRectFill(NSMakeRect(0, 0, pixelsWide, pixelsHigh));
+    NSSize source = image.size;
+    if (source.width > 0 && source.height > 0) {
+        const CGFloat scale = MIN((CGFloat)pixelsWide / source.width, (CGFloat)pixelsHigh / source.height);
+        const NSSize drawn = NSMakeSize(source.width * scale, source.height * scale);
+        const NSRect destination = NSMakeRect(((CGFloat)pixelsWide - drawn.width) * 0.5,
+            ((CGFloat)pixelsHigh - drawn.height) * 0.5, drawn.width, drawn.height);
+        [image drawInRect:destination fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    NSImage *thumbnail = [[NSImage alloc] initWithSize:size];
+    [thumbnail addRepresentation:rep];
+    return thumbnail;
+}
+
+@interface DITFlippedView : NSView
+@end
+@implementation DITFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface DITReferenceRowButton : NSButton
+@end
+@implementation DITReferenceRowButton
+- (NSView *)hitTest:(NSPoint)point {
+    return NSPointInRect(point, self.frame) ? self : nil;
+}
+@end
 
 @implementation DeviceListDelegate
 
@@ -173,6 +319,13 @@ static NSArray<NSString *> *DITToolTitles(void) {
     self.cellLabels = [NSMutableArray array];
     self.cellSettingsButtons = [NSMutableArray array];
     self.cellModes = [NSMutableArray arrayWithObjects:@0, @0, @0, @0, @0, @0, @0, @0, @0, nil];
+    self.cellReferenceImages = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+    self.cellReferenceKeys = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
+    self.cellReferenceButtons = [NSMutableArray array];
+    self.cellReferenceHints = [NSMutableArray array];
+    self.referenceLibrary = [NSMutableArray array];
+    self.renderQueue = dispatch_queue_create("studio.dit.frames", DISPATCH_QUEUE_SERIAL);
+    self.pendingReferenceCaptures = [NSMutableSet set];
     self.cellZoomEnabled = [NSMutableArray arrayWithObjects:@NO, @NO, @NO, @NO, @NO, @NO, @NO, @NO, @NO, nil];
     self.latestCellVectorscopes = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
     self.latestCellFalseColors = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
@@ -218,48 +371,49 @@ static NSArray<NSString *> *DITToolTitles(void) {
     self.devicePicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(18, top, 250, 28) pullsDown:NO];
     self.devicePicker.target = self;
     self.devicePicker.action = @selector(deviceSelectionChanged:);
-    self.devicePicker.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
+    self.devicePicker.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.devicePicker];
 
     self.layoutPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(276, top, 68, 28) pullsDown:NO];
     for (NSString *layout in @[@"1×1", @"1×2", @"2×1", @"2×2", @"2×3", @"3×2", @"3×3"]) [self.layoutPicker addItemWithTitle:layout];
+    [self.layoutPicker selectItemAtIndex:3];
     self.layoutPicker.target = self;
     self.layoutPicker.action = @selector(layoutChanged:);
-    self.layoutPicker.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.layoutPicker.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.layoutPicker];
 
     self.flipLayoutButton = [NSButton buttonWithTitle:@"⇄" target:self action:@selector(flipLayout:)];
     self.flipLayoutButton.frame = NSMakeRect(348, top, 30, 28);
     self.flipLayoutButton.toolTip = @"Поменять столбцы и строки";
-    self.flipLayoutButton.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.flipLayoutButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.flipLayoutButton];
 
     self.rotationPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(384, top, 130, 28) pullsDown:NO];
     for (NSString *title in @[@"Поворот 0°", @"Поворот 90°", @"Поворот 180°", @"Поворот 270°"]) [self.rotationPicker addItemWithTitle:title];
     self.rotationPicker.target = self;
     self.rotationPicker.action = @selector(rotationChanged:);
-    self.rotationPicker.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.rotationPicker.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.rotationPicker];
 
     self.lutToggleButton = [NSButton buttonWithTitle:@"LUT выкл" target:self action:@selector(toggleLut:)];
     self.lutToggleButton.frame = NSMakeRect(520, top, 70, 28);
     self.lutToggleButton.enabled = NO;
-    self.lutToggleButton.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.lutToggleButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.lutToggleButton];
     self.loadLutButton = [NSButton buttonWithTitle:@"Загрузить…" target:self action:@selector(loadLut:)];
     self.loadLutButton.frame = NSMakeRect(596, top, 82, 28);
-    self.loadLutButton.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.loadLutButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.loadLutButton];
     self.clearLutButton = [NSButton buttonWithTitle:@"×" target:self action:@selector(clearLut:)];
     self.clearLutButton.frame = NSMakeRect(682, top, 26, 28);
     self.clearLutButton.toolTip = @"Удалить загруженный 3D LUT";
     self.clearLutButton.enabled = NO;
-    self.clearLutButton.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.clearLutButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.clearLutButton];
     self.rangeModeButton = [NSButton buttonWithTitle:@"Полный" target:self action:@selector(toggleRangeMode:)];
     self.rangeModeButton.frame = NSMakeRect(714, top, 76, 28);
     self.rangeModeButton.toolTip = @"Интерпретация уровней входного RGB: полный или видео 16–235";
-    self.rangeModeButton.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
+    self.rangeModeButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.rangeModeButton];
 
     self.statusLabel = [NSTextField labelWithString:@"Выберите устройство и начните preview."];
@@ -268,7 +422,7 @@ static NSArray<NSString *> *DITToolTitles(void) {
     self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     // Keep status text available internally for diagnostics, but reserve no UI row.
 
-    self.gridContainer = [[NSView alloc] initWithFrame:NSMakeRect(18, 18, content.bounds.size.width - 36, content.bounds.size.height - 76)];
+    self.gridContainer = [[NSView alloc] initWithFrame:NSMakeRect(6, 6, content.bounds.size.width - 12, content.bounds.size.height - 56)];
     self.gridContainer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.gridContainer.postsFrameChangedNotifications = YES;
     [content addSubview:self.gridContainer];
@@ -315,6 +469,8 @@ static NSArray<NSString *> *DITToolTitles(void) {
     [self.cellImageLayers removeAllObjects];
     [self.cellLabels removeAllObjects];
     [self.cellSettingsButtons removeAllObjects];
+    [self.cellReferenceButtons removeAllObjects];
+    [self.cellReferenceHints removeAllObjects];
     switch (self.layoutPicker.indexOfSelectedItem) {
         case 1: self.layoutColumns = 1; self.layoutRows = 2; break;
         case 2: self.layoutColumns = 2; self.layoutRows = 1; break;
@@ -383,6 +539,30 @@ static NSArray<NSString *> *DITToolTitles(void) {
             settingsButton.hidden = YES;
             [cell addSubview:settingsButton];
 
+            NSButton *openReference = DITMakeReferenceButton(@"folder", @"…", @"Открыть референс… (или перетащите файл в ячейку)", self, @selector(openReferenceButton:), (NSInteger)index);
+            NSButton *captureReference = DITMakeReferenceButton(@"camera", @"📷", @"Сохранить текущий кадр как референс", self, @selector(captureReferenceButton:), (NSInteger)index);
+            NSButton *libraryReference = DITMakeReferenceButton(@"photo.on.rectangle", @"▦", @"Выбрать референс из библиотеки", self, @selector(showReferenceLibraryButton:), (NSInteger)index);
+            NSButton *deleteReference = DITMakeReferenceButton(@"trash", @"🗑", @"Удалить текущий референс из библиотеки…", self, @selector(deleteCurrentReferenceButton:), (NSInteger)index);
+            NSButton *clearReference = DITMakeReferenceButton(@"xmark", @"×", @"Закрыть референс", self, @selector(clearReferenceButton:), (NSInteger)index);
+            [cell addSubview:openReference];
+            [cell addSubview:captureReference];
+            [cell addSubview:libraryReference];
+            [cell addSubview:deleteReference];
+            [cell addSubview:clearReference];
+            [self.cellReferenceButtons addObject:@[openReference, captureReference, libraryReference, deleteReference, clearReference]];
+
+            CATextLayer *referenceHint = [CATextLayer layer];
+            referenceHint.string = @"Перетащите изображение или откройте файл";
+            referenceHint.alignmentMode = kCAAlignmentCenter;
+            referenceHint.wrapped = YES;
+            referenceHint.foregroundColor = [NSColor colorWithWhite:0.72 alpha:1.0].CGColor;
+            referenceHint.fontSize = 11;
+            referenceHint.contentsScale = self.window.backingScaleFactor ?: 2.0;
+            referenceHint.zPosition = 50;
+            referenceHint.hidden = YES;
+            [cell.layer addSublayer:referenceHint];
+            [self.cellReferenceHints addObject:referenceHint];
+
             cell.autoresizingMask = NSViewNotSizable;
             [self.gridContainer addSubview:cell];
             [self.cells addObject:cell];
@@ -415,6 +595,18 @@ static NSArray<NSString *> *DITToolTitles(void) {
 
 - (void)gridFrameChanged:(NSNotification *)notification { (void)notification; [self layoutCells]; }
 
+- (BOOL)referenceAspectForCell:(NSUInteger)index width:(CGFloat *)outWidth height:(CGFloat *)outHeight {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count ||
+        self.cellModes[index].integerValue != 6) return NO;
+    id reference = self.cellReferenceImages[index];
+    if (reference == NSNull.null) return NO;
+    CGImageRef image = [(NSImage *)reference CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!image || CGImageGetWidth(image) == 0 || CGImageGetHeight(image) == 0) return NO;
+    *outWidth = (CGFloat)CGImageGetWidth(image);
+    *outHeight = (CGFloat)CGImageGetHeight(image);
+    return YES;
+}
+
 - (void)layoutCells {
     NSInteger columns = MAX(1, self.layoutColumns), rows = MAX(1, self.layoutRows);
     const CGFloat gap = 6.0;
@@ -427,7 +619,9 @@ static NSArray<NSString *> *DITToolTitles(void) {
         cell.frame = NSMakeRect(column * (width + gap), NSHeight(self.gridContainer.bounds) - (row + 1) * height - row * gap, width, height);
         CGFloat sourceWidth = self.lastFrameWidth ?: 16.0;
         CGFloat sourceHeight = self.lastFrameHeight ?: 9.0;
-        if (self.rotationDegrees == 90 || self.rotationDegrees == 270) { CGFloat swap = sourceWidth; sourceWidth = sourceHeight; sourceHeight = swap; }
+        if (![self referenceAspectForCell:index width:&sourceWidth height:&sourceHeight]) {
+            if (self.rotationDegrees == 90 || self.rotationDegrees == 270) { CGFloat swap = sourceWidth; sourceWidth = sourceHeight; sourceHeight = swap; }
+        }
         BOOL horizontalLabel = width / height < sourceWidth / sourceHeight;
         CALayer *imageLayer = self.cellImageLayers[index];
         imageLayer.transform = CATransform3DIdentity;
@@ -446,13 +640,51 @@ static NSArray<NSString *> *DITToolTitles(void) {
     if (index >= self.cellSettingsButtons.count || index >= self.cellModes.count) return;
     NSButton *button = self.cellSettingsButtons[index];
     NSInteger mode = self.cellModes[index].integerValue;
-    button.hidden = mode < 1;
-    if (button.hidden) return;
-    NSRect bounds = self.cells[index].bounds;
-    const CGFloat width = 28.0;
-    const CGFloat height = 22.0;
-    button.frame = NSMakeRect(MAX(4.0, CGRectGetWidth(bounds) - width - 6.0),
-        MAX(6.0, CGRectGetHeight(bounds) - height - 6.0), width, height);
+    BOOL showSettings = mode >= 1 && mode != 6;
+    button.hidden = !showSettings;
+    if (showSettings) {
+        NSRect bounds = self.cells[index].bounds;
+        const CGFloat width = 28.0;
+        const CGFloat height = 22.0;
+        button.frame = NSMakeRect(MAX(4.0, CGRectGetWidth(bounds) - width - 6.0),
+            MAX(6.0, CGRectGetHeight(bounds) - height - 6.0), width, height);
+    }
+    [self updateCellReferenceControls:index];
+}
+
+- (void)updateCellReferenceControls:(NSUInteger)index {
+    if (index >= self.cellReferenceButtons.count || index >= self.cellReferenceHints.count ||
+        index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    NSArray<NSButton *> *buttons = self.cellReferenceButtons[index];
+    BOOL isReference = self.cellModes[index].integerValue == 6;
+    id reference = self.cellReferenceImages[index];
+    BOOL hasImage = reference != NSNull.null;
+    for (NSButton *button in buttons) button.hidden = !isReference;
+    CATextLayer *hint = self.cellReferenceHints[index];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    hint.hidden = !(isReference && !hasImage);
+    if (isReference) {
+        NSRect bounds = self.cells[index].bounds;
+        const CGFloat buttonWidth = 26.0, buttonHeight = 22.0, gap = 4.0;
+        const CGFloat totalWidth = buttonWidth * (CGFloat)buttons.count + gap * (CGFloat)(buttons.count - 1);
+        const CGFloat x = MAX(4.0, CGRectGetWidth(bounds) - totalWidth - 6.0);
+        const CGFloat y = MAX(6.0, CGRectGetHeight(bounds) - buttonHeight - 6.0);
+        for (NSUInteger i = 0; i < buttons.count; ++i)
+            buttons[i].frame = NSMakeRect(x + i * (buttonWidth + gap), y, buttonWidth, buttonHeight);
+        if (buttons.count >= 2) {
+            buttons[buttons.count - 2].enabled = hasImage;
+            buttons[buttons.count - 2].alphaValue = hasImage ? 1.0 : 0.45;
+        }
+        if (buttons.count) {
+            buttons.lastObject.enabled = hasImage;
+            buttons.lastObject.alphaValue = hasImage ? 1.0 : 0.45;
+        }
+        const CGFloat hintWidth = MAX(80.0, CGRectGetWidth(bounds) - 32.0);
+        hint.bounds = CGRectMake(0, 0, hintWidth, 32.0);
+        hint.position = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    }
+    [CATransaction commit];
 }
 
 - (void)layoutCellLabel:(NSUInteger)index {
@@ -474,7 +706,9 @@ static NSArray<NSString *> *DITToolTitles(void) {
     const CGFloat height = CGRectGetHeight(self.cells[index].bounds);
     CGFloat sourceWidth = self.lastFrameWidth ?: 16.0;
     CGFloat sourceHeight = self.lastFrameHeight ?: 9.0;
-    if (self.rotationDegrees == 90 || self.rotationDegrees == 270) { CGFloat swap = sourceWidth; sourceWidth = sourceHeight; sourceHeight = swap; }
+    if (![self referenceAspectForCell:index width:&sourceWidth height:&sourceHeight]) {
+        if (self.rotationDegrees == 90 || self.rotationDegrees == 270) { CGFloat swap = sourceWidth; sourceWidth = sourceHeight; sourceHeight = swap; }
+    }
     BOOL horizontal = width / height < sourceWidth / sourceHeight;
     label.wrapped = NO;
     label.truncationMode = kCATruncationEnd;
@@ -502,12 +736,24 @@ static NSArray<NSString *> *DITToolTitles(void) {
         item.state = self.cellModes[index].integerValue == (NSInteger)mode ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:item];
     }
-    if (self.cellModes[index].integerValue >= 1) {
+    NSInteger currentMode = self.cellModes[index].integerValue;
+    if (currentMode >= 1 && currentMode != 6) {
         [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Настроить…" action:@selector(showToolSettings:) keyEquivalent:@""];
         settings.target = self;
         settings.representedObject = @(index);
         [menu addItem:settings];
+    } else if (currentMode == 6) {
+        [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *open = [[NSMenuItem alloc] initWithTitle:@"Открыть референс…" action:@selector(openReferenceMenu:) keyEquivalent:@""];
+        open.target = self; open.representedObject = @(index); [menu addItem:open];
+        NSMenuItem *capture = [[NSMenuItem alloc] initWithTitle:@"Сохранить текущий кадр как референс" action:@selector(captureReferenceMenu:) keyEquivalent:@""];
+        capture.target = self; capture.representedObject = @(index); [menu addItem:capture];
+        BOOL hasReference = index < self.cellReferenceImages.count && self.cellReferenceImages[index] != NSNull.null;
+        NSMenuItem *remove = [[NSMenuItem alloc] initWithTitle:@"Удалить текущий референс…" action:@selector(deleteCurrentReferenceMenu:) keyEquivalent:@""];
+        remove.target = self; remove.representedObject = @(index); remove.enabled = hasReference; [menu addItem:remove];
+        NSMenuItem *clear = [[NSMenuItem alloc] initWithTitle:@"Закрыть референс" action:@selector(clearReferenceMenu:) keyEquivalent:@""];
+        clear.target = self; clear.representedObject = @(index); clear.enabled = hasReference; [menu addItem:clear];
     }
     return menu;
 }
@@ -515,8 +761,16 @@ static NSArray<NSString *> *DITToolTitles(void) {
 - (void)cell:(NSUInteger)sourceIndex draggedTo:(NSUInteger)destinationIndex {
     if (sourceIndex >= self.cellModes.count || destinationIndex >= self.cellModes.count || sourceIndex == destinationIndex) return;
     [self closeToolSettings];
+    @synchronized(self) {
+        [self.pendingReferenceCaptures removeObject:@(sourceIndex)];
+        [self.pendingReferenceCaptures removeObject:@(destinationIndex)];
+    }
     [self.cellModes exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
     [self.cellToolSettings exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
+    if (sourceIndex < self.cellReferenceImages.count && destinationIndex < self.cellReferenceImages.count)
+        [self.cellReferenceImages exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
+    if (sourceIndex < self.cellReferenceKeys.count && destinationIndex < self.cellReferenceKeys.count)
+        [self.cellReferenceKeys exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
     [self.latestCellParades exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
     [self.latestCellVectorscopes exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
     [self.latestCellFalseColors exchangeObjectAtIndex:sourceIndex withObjectAtIndex:destinationIndex];
@@ -535,8 +789,9 @@ static NSArray<NSString *> *DITToolTitles(void) {
     NSUInteger index = [sender.representedObject unsignedIntegerValue];
     if (index >= self.cellModes.count) return;
     [self closeToolSettings];
+    @synchronized(self) { [self.pendingReferenceCaptures removeObject:@(index)]; }
     self.cellModes[index] = @(sender.tag);
-    if (sender.tag >= 4) self.cellZoomEnabled[index] = @NO;
+    if (sender.tag == 4 || sender.tag == 5) self.cellZoomEnabled[index] = @NO;
     [self updateCell:index];
     [self applyCellZoom:index];
     [self updateCellSettingsButton:index];
@@ -593,7 +848,7 @@ static NSArray<NSString *> *DITToolTitles(void) {
 - (void)openToolSettingsForCell:(NSUInteger)index {
     if (index >= self.cellModes.count) return;
     NSInteger mode = self.cellModes[index].integerValue;
-    if (mode < 1 || mode >= (NSInteger)DITToolTitles().count) return;
+    if (mode < 1 || mode >= (NSInteger)DITToolTitles().count || mode == 6) return;
     [self closeToolSettings];
     NSArray<NSDictionary *> *rows = [self settingsRowsForMode:mode];
     const CGFloat width = 440.0, rowHeight = 42.0;
@@ -802,10 +1057,329 @@ static NSArray<NSString *> *DITToolTitles(void) {
     self.statusLabel.stringValue = @"3D LUT отключён.";
 }
 
+- (void)openReferenceButton:(NSButton *)sender { [self openReferenceForCell:(NSUInteger)MAX(0, sender.tag)]; }
+- (void)captureReferenceButton:(NSButton *)sender { [self captureReferenceForCell:(NSUInteger)MAX(0, sender.tag)]; }
+- (void)clearReferenceButton:(NSButton *)sender { [self clearReferenceForCell:(NSUInteger)MAX(0, sender.tag)]; }
+- (void)openReferenceMenu:(NSMenuItem *)sender { [self openReferenceForCell:[sender.representedObject unsignedIntegerValue]]; }
+- (void)captureReferenceMenu:(NSMenuItem *)sender { [self captureReferenceForCell:[sender.representedObject unsignedIntegerValue]]; }
+- (void)clearReferenceMenu:(NSMenuItem *)sender { [self clearReferenceForCell:[sender.representedObject unsignedIntegerValue]]; }
+
+- (void)showReferenceError:(NSString *)message {
+    self.statusLabel.stringValue = message;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Референс не изменён";
+    alert.informativeText = message;
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+}
+
+- (void)addReferenceToLibrary:(NSImage *)image name:(NSString *)name key:(NSString *)key {
+    if (!image || !key) return;
+    NSString *displayName = name.length ? name : @"Референс";
+    NSImage *thumbnail = DITReferenceThumbnail(image, NSMakeSize(72.0, 54.0));
+    NSDictionary *entry = @{@"key": key, @"name": displayName, @"image": image,
+        @"thumbnail": thumbnail ?: NSNull.null};
+    for (NSUInteger i = 0; i < self.referenceLibrary.count; ++i) {
+        if ([self.referenceLibrary[i][@"key"] isEqualToString:key]) {
+            self.referenceLibrary[i] = entry;
+            return;
+        }
+    }
+    [self.referenceLibrary addObject:entry];
+}
+
+- (void)showReferenceLibraryForCell:(NSUInteger)index relativeToRect:(NSRect)rect
+    ofView:(NSView *)view preferredEdge:(NSRectEdge)edge {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count || !view) return;
+    if (self.referenceLibraryPopover) { [self.referenceLibraryPopover close]; self.referenceLibraryPopover = nil; }
+    self.referenceLibraryCellIndex = index;
+    const CGFloat width = 360.0, rowHeight = 66.0;
+    const NSUInteger count = self.referenceLibrary.count;
+    const CGFloat visibleRows = MIN((CGFloat)MAX(1, (NSInteger)count), 6.0);
+    const CGFloat height = count ? visibleRows * rowHeight + 8.0 : 56.0;
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    if (count == 0) {
+        NSTextField *empty = [NSTextField labelWithString:@"Пока пусто — загрузите или перетащите изображение"];
+        empty.frame = NSMakeRect(12, 17, width - 24, 20);
+        empty.font = [NSFont systemFontOfSize:12.0];
+        empty.textColor = NSColor.secondaryLabelColor;
+        [content addSubview:empty];
+    } else {
+        const CGFloat documentHeight = count * rowHeight + 8.0;
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:content.bounds];
+        scroll.drawsBackground = NO;
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        scroll.borderType = NSNoBorder;
+        DITFlippedView *document = [[DITFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, documentHeight)];
+        for (NSUInteger i = 0; i < count; ++i) {
+            NSDictionary *entry = self.referenceLibrary[i];
+            DITReferenceRowButton *row = [[DITReferenceRowButton alloc] initWithFrame:NSMakeRect(8, 4 + i * rowHeight, width - 16, rowHeight - 6)];
+            row.bordered = NO;
+            row.title = @"";
+            row.tag = (NSInteger)i;
+            row.target = self;
+            row.action = @selector(selectReferenceFromLibraryButton:);
+            row.wantsLayer = YES;
+            row.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
+            row.layer.cornerRadius = 7.0;
+            row.layer.borderWidth = 0.5;
+            row.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+            NSImageView *imageView = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 3, 72, 54)];
+            imageView.imageFrameStyle = NSImageFrameNone;
+            imageView.imageAlignment = NSImageAlignCenter;
+            imageView.imageScaling = NSImageScaleProportionallyDown;
+            id thumbnail = entry[@"thumbnail"];
+            if ([thumbnail isKindOfClass:NSImage.class]) imageView.image = thumbnail;
+            [row addSubview:imageView];
+            NSTextField *label = [NSTextField labelWithString:entry[@"name"] ?: @"Референс"];
+            label.frame = NSMakeRect(92, 19, CGRectGetWidth(row.bounds) - 102, 22);
+            label.font = [NSFont systemFontOfSize:13.0];
+            label.textColor = NSColor.labelColor;
+            label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            [row addSubview:label];
+            [document addSubview:row];
+        }
+        scroll.documentView = document;
+        [content addSubview:scroll];
+    }
+    NSViewController *controller = [[NSViewController alloc] init];
+    controller.view = content;
+    NSPopover *popover = [[NSPopover alloc] init];
+    popover.contentViewController = controller;
+    popover.behavior = NSPopoverBehaviorTransient;
+    popover.animates = YES;
+    self.referenceLibraryPopover = popover;
+    [popover showRelativeToRect:rect ofView:view preferredEdge:edge];
+}
+
+- (void)showReferenceLibraryButton:(NSButton *)sender {
+    NSUInteger index = (NSUInteger)MAX(0, sender.tag);
+    [self showReferenceLibraryForCell:index relativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMinY];
+}
+
+- (void)selectReferenceFromLibraryButton:(NSButton *)sender {
+    NSInteger libraryIndex = sender.tag;
+    NSUInteger cellIndex = self.referenceLibraryCellIndex;
+    [self.referenceLibraryPopover close];
+    self.referenceLibraryPopover = nil;
+    if (libraryIndex < 0 || libraryIndex >= (NSInteger)self.referenceLibrary.count) return;
+    [self applyReferenceLibraryEntry:self.referenceLibrary[(NSUInteger)libraryIndex] toCell:cellIndex];
+}
+
+- (void)applyReferenceLibraryEntry:(NSDictionary *)entry toCell:(NSUInteger)index {
+    if (!entry || index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    NSImage *image = entry[@"image"];
+    if (!image) return;
+    [self closeToolSettings];
+    @synchronized(self) { [self.pendingReferenceCaptures removeObject:@(index)]; }
+    self.cellModes[index] = @6;
+    self.cellReferenceImages[index] = image;
+    if (index < self.cellReferenceKeys.count) self.cellReferenceKeys[index] = entry[@"key"] ?: NSNull.null;
+    [self updateCell:index];
+    [self applyCellZoom:index];
+    [self refreshActiveToolMask];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Референс из библиотеки: %@", entry[@"name"]];
+}
+
+- (void)deleteCurrentReferenceButton:(NSButton *)sender { [self deleteCurrentReferenceForCell:(NSUInteger)MAX(0, sender.tag)]; }
+- (void)deleteCurrentReferenceMenu:(NSMenuItem *)sender { [self deleteCurrentReferenceForCell:[sender.representedObject unsignedIntegerValue]]; }
+
+- (void)deleteCurrentReferenceForCell:(NSUInteger)index {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    id reference = self.cellReferenceImages[index];
+    if (reference == NSNull.null) return;
+    id storedKey = index < self.cellReferenceKeys.count ? self.cellReferenceKeys[index] : NSNull.null;
+    NSString *key = [storedKey isKindOfClass:NSString.class] ? storedKey : nil;
+    NSString *name = nil;
+    NSInteger libraryIndex = -1;
+    for (NSUInteger i = 0; i < self.referenceLibrary.count; ++i) {
+        NSDictionary *entry = self.referenceLibrary[i];
+        BOOL matches = key ? [entry[@"key"] isEqualToString:key] : (entry[@"image"] == reference);
+        if (matches) { libraryIndex = (NSInteger)i; key = entry[@"key"]; name = entry[@"name"]; break; }
+    }
+    NSString *text = (name.length && libraryIndex >= 0)
+        ? [NSString stringWithFormat:@"Удалить «%@» из библиотеки референсов? Референс в этой ячейке будет закрыт.", name]
+        : @"Закрыть референс в этой ячейке?";
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Удалить референс?";
+    alert.informativeText = text;
+    [alert addButtonWithTitle:@"Удалить"];
+    [alert addButtonWithTitle:@"Отмена"];
+    alert.buttons[0].hasDestructiveAction = YES;
+    __weak DeviceListDelegate *weakSelf = self;
+    NSString *targetKey = key;
+    NSInteger targetLibraryIndex = libraryIndex;
+    [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) return;
+        DeviceListDelegate *strongSelf = weakSelf;
+        if (strongSelf) [strongSelf finishDeleteCurrentReferenceForCell:index libraryIndex:targetLibraryIndex key:targetKey];
+    }];
+}
+
+- (void)finishDeleteCurrentReferenceForCell:(NSUInteger)index libraryIndex:(NSInteger)libraryIndex key:(NSString *)key {
+    NSString *removedName = nil;
+    if (key) {
+        for (NSUInteger i = 0; i < self.referenceLibrary.count; ++i) {
+            if ([self.referenceLibrary[i][@"key"] isEqualToString:key]) {
+                removedName = self.referenceLibrary[i][@"name"];
+                [self.referenceLibrary removeObjectAtIndex:i];
+                break;
+            }
+        }
+    } else if (libraryIndex >= 0 && libraryIndex < (NSInteger)self.referenceLibrary.count) {
+        removedName = self.referenceLibrary[(NSUInteger)libraryIndex][@"name"];
+        [self.referenceLibrary removeObjectAtIndex:(NSUInteger)libraryIndex];
+    }
+    if (index < self.cellReferenceImages.count && index < self.cellModes.count) {
+        BOOL hasStoredKey = index < self.cellReferenceKeys.count && [self.cellReferenceKeys[index] isKindOfClass:NSString.class];
+        BOOL sameReference = key ? (hasStoredKey && [self.cellReferenceKeys[index] isEqualToString:key])
+                                 : (self.cellReferenceImages[index] != NSNull.null);
+        if (sameReference) {
+            @synchronized(self) { [self.pendingReferenceCaptures removeObject:@(index)]; }
+            self.cellReferenceImages[index] = NSNull.null;
+            if (index < self.cellReferenceKeys.count) self.cellReferenceKeys[index] = NSNull.null;
+            [self updateCell:index];
+        }
+    }
+    if (removedName) self.statusLabel.stringValue = [NSString stringWithFormat:@"Удалён из библиотеки референсов: %@", removedName];
+    else self.statusLabel.stringValue = @"Референс закрыт.";
+}
+
+- (void)openReferenceForCell:(NSUInteger)index {
+    if (index >= self.cellModes.count) return;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.allowedContentTypes = @[UTTypeImage];
+    panel.title = @"Открыть референсное изображение";
+    if ([panel runModal] == NSModalResponseOK && panel.URL) [self loadReferenceURL:panel.URL forCell:index];
+}
+
+- (BOOL)loadReferenceURL:(NSURL *)url forCell:(NSUInteger)index {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return NO;
+    NSNumber *fileSize = nil;
+    [url getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+    if (fileSize && fileSize.unsignedLongLongValue > 100ULL * 1024ULL * 1024ULL) {
+        [self showReferenceError:@"Файл больше 100 МБ."];
+        return NO;
+    }
+    NSImage *image = [[NSImage alloc] initWithContentsOfURL:url];
+    CGImageRef probe = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : nullptr;
+    if (!image || !image.isValid || !probe || CGImageGetWidth(probe) == 0 || CGImageGetHeight(probe) == 0) {
+        [self showReferenceError:@"Не удалось открыть изображение. Выберите PNG, JPEG или другой поддерживаемый формат."];
+        return NO;
+    }
+    [self closeToolSettings];
+    @synchronized(self) { [self.pendingReferenceCaptures removeObject:@(index)]; }
+    self.cellModes[index] = @6;
+    self.cellReferenceImages[index] = image;
+    if (index < self.cellReferenceKeys.count) self.cellReferenceKeys[index] = url.path;
+    [self addReferenceToLibrary:image name:url.lastPathComponent ?: url.path key:url.path];
+    [self updateCell:index];
+    [self applyCellZoom:index];
+    [self refreshActiveToolMask];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Референс загружен: %@", url.lastPathComponent ?: url.path];
+    return YES;
+}
+
+- (BOOL)cell:(NSUInteger)index dropReferenceURL:(NSURL *)url {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return NO;
+    return [self loadReferenceURL:url forCell:index];
+}
+
+- (void)captureReferenceForCell:(NSUInteger)index {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    if (!self.captureSession || !self.selectedDevice) {
+        [self showReferenceError:@"Нет активного кадра: выберите камеру для сохранения референса."];
+        return;
+    }
+    if (self.cellModes[index].integerValue != 6) {
+        [self closeToolSettings];
+        self.cellModes[index] = @6;
+        [self updateCell:index];
+        [self applyCellZoom:index];
+        [self refreshActiveToolMask];
+    }
+    @synchronized(self) { [self.pendingReferenceCaptures addObject:@(index)]; }
+    self.statusLabel.stringValue = @"Текущий кадр будет сохранён как референс.";
+}
+
+- (void)clearReferenceForCell:(NSUInteger)index {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    @synchronized(self) { [self.pendingReferenceCaptures removeObject:@(index)]; }
+    if (self.cellReferenceImages[index] == NSNull.null) return;
+    self.cellReferenceImages[index] = NSNull.null;
+    if (index < self.cellReferenceKeys.count) self.cellReferenceKeys[index] = NSNull.null;
+    [self updateCell:index];
+    self.statusLabel.stringValue = @"Референс закрыт.";
+}
+
 - (void)cell:(NSUInteger)index clickedAtPoint:(NSPoint)point { (void)index; (void)point; }
 
+- (CIImage *)ciImageForReferenceImage:(NSImage *)image {
+    if (!image) return nil;
+    CGImageRef cgImage = [image CGImageForProposedRect:NULL context:nil hints:nil];
+    return cgImage ? [CIImage imageWithCGImage:cgImage] : nil;
+}
+
+- (void)beginReferenceFeedForCell:(NSUInteger)index {
+    if (index >= self.cellReferenceImages.count || index >= self.cellModes.count) return;
+    if (self.cellModes[index].integerValue != 6) return;
+    id reference = self.cellReferenceImages[index];
+    if (reference == NSNull.null) return;
+    NSImage *image = (NSImage *)reference;
+    uint64_t generation = 0;
+    @synchronized(self) {
+        self.heldReferenceImage = image;
+        ++self.feedGeneration;
+        generation = self.feedGeneration;
+    }
+    __weak DeviceListDelegate *weakSelf = self;
+    dispatch_async(self.renderQueue, ^{
+        DeviceListDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSImage *active = nil;
+        @synchronized(strongSelf) {
+            if (strongSelf.feedGeneration == generation) active = strongSelf.heldReferenceImage;
+        }
+        if (!active) return;
+        CIImage *ciImage = [strongSelf ciImageForReferenceImage:active];
+        if (!ciImage) return;
+        [strongSelf renderInputImage:ciImage applyRangeAndLut:NO allowCapture:NO forceScopes:YES];
+    });
+}
+
+- (void)endReferenceFeed {
+    BOOL hadReference = NO;
+    @synchronized(self) {
+        if (self.heldReferenceImage) {
+            hadReference = YES;
+            self.heldReferenceImage = nil;
+            ++self.feedGeneration;
+        }
+    }
+    if (!hadReference) return;
+    [self resetLatestCellImages];
+    for (NSUInteger i = 0; i < self.cells.count; ++i) [self updateCell:i];
+}
+
+- (void)cell:(NSUInteger)index pressBeganAtPoint:(NSPoint)point {
+    (void)point;
+    [self beginReferenceFeedForCell:index];
+}
+
+- (void)cellPressEnded:(NSUInteger)index {
+    (void)index;
+    [self endReferenceFeed];
+}
+
 - (void)cell:(NSUInteger)index doubleClickedAt:(NSPoint)point {
-    if (index >= self.cells.count || self.cellModes[index].integerValue >= 4) return;
+    if (index >= self.cells.count) return;
+    NSInteger mode = self.cellModes[index].integerValue;
+    if (mode == 4 || mode == 5) return;
     BOOL enable = !self.cellZoomEnabled[index].boolValue;
     self.cellZoomEnabled[index] = @(enable);
     if (enable && [self.cellZoomScales[index] doubleValue] < 2.0) self.cellZoomScales[index] = @2.0;
@@ -820,7 +1394,8 @@ static NSArray<NSString *> *DITToolTitles(void) {
 }
 
 - (void)cell:(NSUInteger)index zoomWheel:(CGFloat)delta at:(NSPoint)point {
-    if (index >= self.cells.count || !self.cellZoomEnabled[index].boolValue || self.cellModes[index].integerValue >= 4) return;
+    if (index >= self.cells.count || !self.cellZoomEnabled[index].boolValue ||
+        self.cellModes[index].integerValue == 4 || self.cellModes[index].integerValue == 5) return;
     CALayer *layer = self.cellImageLayers[index];
     CGFloat oldScale = [self.cellZoomScales[index] doubleValue];
     CGFloat newScale = MAX(1.25, MIN(8.0, oldScale + (delta > 0 ? 0.15 : -0.15)));
@@ -885,7 +1460,16 @@ static NSArray<NSString *> *DITToolTitles(void) {
             case 2: image = self.latestCellSkinTones[index] == NSNull.null ? nil : self.latestCellSkinTones[index]; break;
             case 3: image = self.latestCellSaturations[index] == NSNull.null ? nil : self.latestCellSaturations[index]; break;
             case 4: { id cached = self.latestCellVectorscopes[index]; image = cached == NSNull.null ? self.latestVectorscope : cached; break; }
-            default: { id cached = self.latestCellParades[index]; image = cached == NSNull.null ? self.latestParade : cached; break; }
+            case 5: { id cached = self.latestCellParades[index]; image = cached == NSNull.null ? self.latestParade : cached; break; }
+            case 6: {
+                id reference = index < self.cellReferenceImages.count ? self.cellReferenceImages[index] : NSNull.null;
+                if (reference != NSNull.null) {
+                    CGImageRef cgImage = [(NSImage *)reference CGImageForProposedRect:NULL context:nil hints:nil];
+                    image = cgImage ? (__bridge id)cgImage : nil;
+                }
+                break;
+            }
+            default: image = nil; break;
         }
         layer.contents = image;
     }
@@ -955,10 +1539,9 @@ static NSArray<NSString *> *DITToolTitles(void) {
     AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
     output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) };
     output.alwaysDiscardsLateVideoFrames = YES;
-    dispatch_queue_t outputQueue = dispatch_queue_create("studio.dit.preview.frames", DISPATCH_QUEUE_SERIAL);
     if (![session canAddOutput:output]) { self.statusLabel.stringValue = @"Не удалось включить получение кадров."; return; }
     [session addOutput:output];
-    [output setSampleBufferDelegate:self queue:outputQueue];
+    [output setSampleBufferDelegate:self queue:self.renderQueue];
     self.captureSession = session;
     self.lastFrameTime = 0;
     self.captureStartedAt = CFAbsoluteTimeGetCurrent();
@@ -979,16 +1562,32 @@ static NSArray<NSString *> *DITToolTitles(void) {
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
     (void)output; (void)connection;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    self.lastFrameTime = now;
+    self.lastFrameTime = CFAbsoluteTimeGetCurrent();
     CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(sampleBuffer);
     CMVideoDimensions dimensions = description ? CMVideoFormatDescriptionGetDimensions(description) : (CMVideoDimensions){0, 0};
-    CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     BOOL frameSizeChanged = self.lastFrameWidth != dimensions.width || self.lastFrameHeight != dimensions.height;
     self.lastFrameWidth = dimensions.width;
     self.lastFrameHeight = dimensions.height;
     if (frameSizeChanged) dispatch_async(dispatch_get_main_queue(), ^{ [self layoutCells]; });
 
+    NSImage *heldReference = nil;
+    @synchronized(self) { heldReference = self.heldReferenceImage; }
+    if (heldReference) {
+        CIImage *referenceImage = [self ciImageForReferenceImage:heldReference];
+        if (referenceImage) [self renderInputImage:referenceImage applyRangeAndLut:NO allowCapture:NO forceScopes:NO];
+        return;
+    }
+    CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuffer) return;
+    CIImage *sourceImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+    [self renderInputImage:sourceImage applyRangeAndLut:YES allowCapture:YES forceScopes:NO];
+}
+
+- (void)renderInputImage:(CIImage *)sourceImage applyRangeAndLut:(BOOL)applyRangeAndLut allowCapture:(BOOL)allowCapture forceScopes:(BOOL)forceScopes {
+    if (!sourceImage) return;
+    BOOL isReferenceInput = !applyRangeAndLut;
+    uint64_t activeFeedGeneration = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     NSMutableDictionary<NSNumber *, id> *falseColorImages = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSNumber *, id> *skinToneImages = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSNumber *, id> *saturationImages = [NSMutableDictionary dictionary];
@@ -1002,40 +1601,44 @@ static NSArray<NSString *> *DITToolTitles(void) {
     uint32_t activeLutDimension = 0;
     uint64_t activeLutGeneration = 0;
     NSArray<NSDictionary<NSString *, NSNumber *> *> *settingsSnapshot = nil;
+    NSArray<NSNumber *> *pendingCaptureCells = nil;
     @synchronized(self) {
-        activeLutData = self.lutEnabled ? self.lutData : nil;
-        applyVideoRange = self.videoRangeEnabled;
+        activeLutData = (applyRangeAndLut && self.lutEnabled) ? self.lutData : nil;
+        applyVideoRange = applyRangeAndLut && self.videoRangeEnabled;
         domainMin = self.lutDomainMin;
         domainMax = self.lutDomainMax;
         activeLutDimension = self.lutDimension;
         activeLutGeneration = self.lutGeneration;
         settingsSnapshot = self.captureCellSettings;
+        activeFeedGeneration = self.feedGeneration;
+        pendingCaptureCells = allowCapture ? [self.pendingReferenceCaptures allObjects] : @[];
     }
     uint8_t activeMask = self.activeToolMask;
     NSArray<NSNumber *> *modes = self.captureCellModes;
-    BOOL hasLivePreview = pixelBuffer && [modes containsObject:@0];
+    BOOL hasLivePreview = [modes containsObject:@0] || pendingCaptureCells.count > 0;
     BOOL hasScope = (activeMask & (16 | 32)) != 0;
-    BOOL processScopes = hasScope && now - self.lastScopeUpdate >= 0.1;
+    BOOL processScopes = hasScope && (forceScopes || now - self.lastScopeUpdate >= 0.1);
     if (processScopes) self.lastScopeUpdate = now;
     auto settingFloat = [](NSDictionary *settings, NSString *key, float fallback) {
         NSNumber *value = settings[key];
         return value ? value.floatValue : fallback;
     };
-    BOOL processFrame = pixelBuffer && (hasLivePreview || (activeMask & (1 | 2 | 8)) != 0 || processScopes);
+    BOOL processFrame = hasLivePreview || (activeMask & (1 | 2 | 8)) != 0 || processScopes;
     if (processFrame) {
-        CIImage *sourceImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
         CIImage *inputImage = sourceImage;
-        if (applyVideoRange && self.videoRangeKernel) {
-            CIImage *expanded = [self.videoRangeKernel applyWithExtent:sourceImage.extent arguments:@[sourceImage]];
-            if (expanded) inputImage = expanded;
-        }
-        if (activeLutData && activeLutDimension >= 2 && domainMin && domainMax && self.lutDomainKernel) {
-            CIImage *normalized = [self.lutDomainKernel applyWithExtent:inputImage.extent
-                arguments:@[inputImage, domainMin, domainMax]];
-            CIImage *mapped = [normalized imageByApplyingFilter:@"CIColorCube" withInputParameters:@{
-                @"inputCubeDimension": @(activeLutDimension), @"inputCubeData": activeLutData
-            }];
-            if (mapped) inputImage = mapped;
+        if (applyRangeAndLut) {
+            if (applyVideoRange && self.videoRangeKernel) {
+                CIImage *expanded = [self.videoRangeKernel applyWithExtent:sourceImage.extent arguments:@[sourceImage]];
+                if (expanded) inputImage = expanded;
+            }
+            if (activeLutData && activeLutDimension >= 2 && domainMin && domainMax && self.lutDomainKernel) {
+                CIImage *normalized = [self.lutDomainKernel applyWithExtent:inputImage.extent
+                    arguments:@[inputImage, domainMin, domainMax]];
+                CIImage *mapped = [normalized imageByApplyingFilter:@"CIColorCube" withInputParameters:@{
+                    @"inputCubeDimension": @(activeLutDimension), @"inputCubeData": activeLutData
+                }];
+                if (mapped) inputImage = mapped;
+            }
         }
         NSInteger rotation = self.rotationDegrees;
         if (rotation == 90) inputImage = [inputImage imageByApplyingOrientation:kCGImagePropertyOrientationRight];
@@ -1135,8 +1738,10 @@ static NSArray<NSString *> *DITToolTitles(void) {
 
     if (falseColorImages.count || skinToneImages.count || saturationImages.count || vectorscopeImages.count || paradeImages.count || lutPreview) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!self.captureSession) return;
-            @synchronized(self) { if (self.lutGeneration != activeLutGeneration) return; }
+            if (!self.captureSession && !isReferenceInput) return;
+            @synchronized(self) {
+                if (self.lutGeneration != activeLutGeneration || self.feedGeneration != activeFeedGeneration) return;
+            }
             if (lutPreview) self.latestLutPreview = lutPreview;
             for (NSNumber *key in falseColorImages) {
                 NSUInteger i = key.unsignedIntegerValue;
@@ -1167,9 +1772,38 @@ static NSArray<NSString *> *DITToolTitles(void) {
                 else if (mode == 4 && vectorscopeImages[@(i)]) self.cellImageLayers[i].contents = vectorscopeImages[@(i)];
                 else if (mode == 5 && paradeImages[@(i)]) self.cellImageLayers[i].contents = paradeImages[@(i)];
             }
+            if (lutPreview && pendingCaptureCells.count) {
+                CGImageRef snapshotImage = (__bridge CGImageRef)lutPreview;
+                NSImage *snapshot = snapshotImage ? [[NSImage alloc] initWithCGImage:snapshotImage
+                    size:NSMakeSize(CGImageGetWidth(snapshotImage), CGImageGetHeight(snapshotImage))] : nil;
+                if (snapshot) {
+                    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+                    formatter.dateFormat = @"HH:mm:ss";
+                    NSString *captureName = [NSString stringWithFormat:@"Кадр %@", [formatter stringFromDate:[NSDate date]]];
+                    NSString *captureKey = [NSString stringWithFormat:@"capture:%.6f", CFAbsoluteTimeGetCurrent()];
+                    NSMutableArray<NSNumber *> *applied = [NSMutableArray array];
+                    for (NSNumber *cellNumber in pendingCaptureCells) {
+                        NSUInteger cellIndex = cellNumber.unsignedIntegerValue;
+                        if (cellIndex >= self.cellReferenceImages.count || cellIndex >= self.cellModes.count) continue;
+                        BOOL stillPending = NO;
+                        @synchronized(self) { stillPending = [self.pendingReferenceCaptures containsObject:cellNumber]; }
+                        if (!stillPending) continue;
+                        self.cellReferenceImages[cellIndex] = snapshot;
+                        if (cellIndex < self.cellReferenceKeys.count) self.cellReferenceKeys[cellIndex] = captureKey;
+                        if (self.cellModes[cellIndex].integerValue == 6) [self updateCell:cellIndex];
+                        [applied addObject:cellNumber];
+                    }
+                    @synchronized(self) { [self.pendingReferenceCaptures minusSet:[NSSet setWithArray:applied]]; }
+                    if (applied.count) {
+                        [self addReferenceToLibrary:snapshot name:captureName key:captureKey];
+                        self.statusLabel.stringValue = @"Текущий кадр сохранён как референс.";
+                    }
+                }
+            }
         });
     }
 }
+
 
 - (void)checkSignalFreshness:(NSTimer *)timer {
     (void)timer;
@@ -1187,6 +1821,13 @@ static NSArray<NSString *> *DITToolTitles(void) {
 - (void)stopPreview {
     [self.signalTimer invalidate];
     self.signalTimer = nil;
+    @synchronized(self) {
+        [self.pendingReferenceCaptures removeAllObjects];
+        if (self.heldReferenceImage) {
+            self.heldReferenceImage = nil;
+            ++self.feedGeneration;
+        }
+    }
     AVCaptureSession *session = self.captureSession;
     self.captureSession = nil;
     if (session) {
