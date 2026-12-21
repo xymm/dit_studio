@@ -26,3 +26,6 @@ xcuserdata/
 /local/
 .env
 .env.local
+
+# Local automatic build counter
+/build_number.txt

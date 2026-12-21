@@ -1,8 +1,14 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <CommonCrypto/CommonDigest.h>
 #include "frame_contract.hpp"
+#include "dit_version.hpp"
+#include "embedded_luts.hpp"
 #include "lut_cube.hpp"
 #include "scope_tools.hpp"
+#include "zip_archive.hpp"
+#include <cstdio>
+#include <cstdlib>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
@@ -112,9 +118,9 @@
 @property(nonatomic, strong) NSPopUpButton *devicePicker;
 @property(nonatomic, strong) NSPopUpButton *layoutPicker;
 @property(nonatomic, strong) NSButton *flipLayoutButton;
-@property(nonatomic, strong) NSButton *loadLutButton;
-@property(nonatomic, strong) NSButton *lutToggleButton;
-@property(nonatomic, strong) NSButton *clearLutButton;
+@property(nonatomic, strong) NSPopUpButton *lutPicker;
+@property(nonatomic, strong) NSMutableArray<NSDictionary *> *customLuts;
+@property(nonatomic, copy) NSString *currentCustomLutID;
 @property(nonatomic, strong) NSButton *rangeModeButton;
 @property(nonatomic, strong) NSPopUpButton *rotationPicker;
 @property(nonatomic, strong) AVCaptureDevice *selectedDevice;
@@ -158,7 +164,14 @@
 @property(nonatomic, strong) id latestVectorscope;
 @property(nonatomic, strong) id latestParade;
 @property(nonatomic, strong) id latestLutPreview;
+@property(nonatomic, strong) NSButton *presetsButton;
+@property(nonatomic, strong) NSPopover *presetsPopover;
+@property(nonatomic, copy) NSArray<NSURL *> *presetFileURLs;
+@property(nonatomic, copy) NSString *currentPresetName;
 @property(nonatomic, strong) NSData *lutData;
+@property(nonatomic, copy) NSString *lutSourceText;
+@property(nonatomic, copy) NSString *lutSourceName;
+@property(nonatomic) BOOL lutIsCustom;
 @property(nonatomic, strong) CIVector *lutDomainMin;
 @property(nonatomic, strong) CIVector *lutDomainMax;
 @property(nonatomic) uint32_t lutDimension;
@@ -192,9 +205,12 @@
 - (void)refreshActiveToolMask;
 - (void)syncCaptureCellState;
 - (id)imageFromRGBABytes:(const std::vector<uint8_t>&)pixels width:(uint32_t)width height:(uint32_t)height;
-- (void)loadLut:(id)sender;
-- (void)toggleLut:(id)sender;
-- (void)clearLut:(id)sender;
+- (BOOL)loadLut:(id)sender;
+- (void)lutPickerChanged:(NSPopUpButton *)sender;
+- (void)rebuildLutPickerSelectingOff:(BOOL)off builtin:(NSInteger)builtin customID:(NSString *)customID;
+- (NSInteger)embeddedLutIndexForName:(NSString *)name;
+- (BOOL)applyPreparedLut:(NSDictionary *)prepared custom:(BOOL)custom;
+- (void)restoreLutPickerSelection;
 - (void)toggleRangeMode:(id)sender;
 - (void)showToolSettings:(NSMenuItem *)sender;
 - (void)openCellToolSettings:(NSButton *)sender;
@@ -228,8 +244,72 @@
 - (void)renderInputImage:(CIImage *)sourceImage applyRangeAndLut:(BOOL)applyRangeAndLut allowCapture:(BOOL)allowCapture forceScopes:(BOOL)forceScopes;
 - (void)beginReferenceFeedForCell:(NSUInteger)index;
 - (void)endReferenceFeed;
+- (NSDictionary *)prepareLutFromText:(NSString *)text name:(NSString *)name error:(NSString **)error;
+- (BOOL)writePresetToURL:(NSURL *)url name:(NSString *)name error:(NSString **)error;
+- (NSURL *)lastSessionURL;
+- (void)saveLastSession;
+- (void)restoreLastSessionIfAvailable;
+- (NSDictionary *)preparedPresetFromURL:(NSURL *)url error:(NSString **)error;
+- (BOOL)applyPreparedPreset:(NSDictionary *)prepared error:(NSString **)error;
+- (NSArray<NSURL *> *)localPresetURLs;
+- (NSString *)presetDisplayNameForURL:(NSURL *)url;
+- (void)showPresetsPopover:(NSButton *)sender;
+- (void)showPresetsPopoverForButton:(NSButton *)button;
+- (void)rebuildPresetsPopover;
+- (void)saveCurrentPresetAction:(id)sender;
+- (void)importPresetAction:(id)sender;
+- (void)applyPresetRow:(NSButton *)sender;
+- (void)renamePresetRow:(NSButton *)sender;
+- (void)exportPresetRow:(NSButton *)sender;
+- (void)deletePresetRow:(NSButton *)sender;
+- (void)showPresetError:(NSString *)message;
+- (NSURL *)presetURLForRowTag:(NSInteger)tag;
 - (void)resetLatestCellImages;
 @end
+
+static NSMutableDictionary<NSString *, NSNumber *> *DITDefaultCellSettings(void) {
+    return [@{
+        @"skinHue": @19.0, @"skinMagenta": @10.0, @"skinGreen": @10.0,
+        @"skinTolerance": @3.0, @"skinSatMin": @0.08, @"lumaLow": @0.10, @"lumaHigh": @0.80,
+        @"paradeGamma": @3.0, @"paradeGridBrightness": @0.59, @"paradeDataBrightness": @2.0,
+        @"scopeGridBrightness": @0.43, @"scopeDataBrightness": @2.0,
+        @"scopeZoom": @1.0, @"greenPosition": @0.50,
+        @"rangeLow": @0.0, @"rangeHigh": @1.0, @"gamma": @1.0
+    } mutableCopy];
+}
+
+static NSString *DITPresetFileName(NSString *name) {
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|\n\r\t"];
+    NSArray<NSString *> *parts = [name componentsSeparatedByCharactersInSet:bad];
+    NSString *clean = [[parts componentsJoinedByString:@"_"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while ([clean hasPrefix:@"."]) clean = [clean substringFromIndex:1];
+    if (!clean.length) clean = @"Пресет";
+    return [clean stringByAppendingPathExtension:@"ditpreset"];
+}
+
+static NSString *DITSHA256(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {};
+    CC_SHA256(data.bytes, static_cast<CC_LONG>(data.length), digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (unsigned char byte : digest) [hex appendFormat:@"%02x", byte];
+    return hex;
+}
+
+static NSData *DITPNGDataFromImage(NSImage *image) {
+    if (!image) return nil;
+    CGImageRef cgImage = [image CGImageForProposedRect:NULL context:nil hints:nil];
+    if (!cgImage) return nil;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImage];
+    return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+
+static NSImage *DITImageFromData(NSData *data) {
+    if (!data.length) return nil;
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    CGImageRef probe = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : nullptr;
+    if (!image || !image.isValid || !probe || CGImageGetWidth(probe) == 0 || CGImageGetHeight(probe) == 0) return nil;
+    return image;
+}
 
 static NSArray<NSString *> *DITToolTitles(void) {
     return @[@"Live preview", @"False color", @"Skin tone", @"Saturation map", @"Vectorscope", @"RGB parade", @"Референс"];
@@ -324,6 +404,9 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     self.cellReferenceButtons = [NSMutableArray array];
     self.cellReferenceHints = [NSMutableArray array];
     self.referenceLibrary = [NSMutableArray array];
+    self.customLuts = [NSMutableArray array];
+    self.currentCustomLutID = nil;
+    self.currentPresetName = nil;
     self.renderQueue = dispatch_queue_create("studio.dit.frames", DISPATCH_QUEUE_SERIAL);
     self.pendingReferenceCaptures = [NSMutableSet set];
     self.cellZoomEnabled = [NSMutableArray arrayWithObjects:@NO, @NO, @NO, @NO, @NO, @NO, @NO, @NO, @NO, nil];
@@ -332,14 +415,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     self.latestCellSkinTones = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
     self.latestCellSaturations = [NSMutableArray arrayWithObjects:NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, NSNull.null, nil];
     self.cellToolSettings = [NSMutableArray array];
-    for (NSUInteger i = 0; i < 9; ++i) [self.cellToolSettings addObject:[@{
-        @"skinHue": @19.0, @"skinMagenta": @10.0, @"skinGreen": @10.0,
-        @"skinTolerance": @3.0, @"skinSatMin": @0.08, @"lumaLow": @0.10, @"lumaHigh": @0.80,
-        @"paradeGamma": @3.0, @"paradeGridBrightness": @0.59, @"paradeDataBrightness": @2.0,
-        @"scopeGridBrightness": @0.43, @"scopeDataBrightness": @2.0,
-        @"scopeZoom": @1.0, @"greenPosition": @0.50,
-        @"rangeLow": @0.0, @"rangeHigh": @1.0, @"gamma": @1.0
-    } mutableCopy]];
+    for (NSUInteger i = 0; i < 9; ++i) [self.cellToolSettings addObject:DITDefaultCellSettings()];
     self.cellZoomScales = [NSMutableArray arrayWithObjects:@2.0, @2.0, @2.0, @2.0, @2.0, @2.0, @2.0, @2.0, @2.0, nil];
     self.cellZoomOffsets = [NSMutableArray arrayWithObjects:[NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], nil];
     self.cellZoomBaseCenters = [NSMutableArray arrayWithObjects:[NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], [NSValue valueWithPoint:NSZeroPoint], nil];
@@ -362,19 +438,19 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1120, 760)
         styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
         backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"DIT Studio — prototype";
-    self.window.minSize = NSMakeSize(900, 480);
+    self.window.title = [NSString stringWithFormat:@"DIT Studio %@", [NSString stringWithUTF8String:dit::app_version_display()]];
+    self.window.minSize = NSMakeSize(760, 480);
     [self.window center];
     NSView *content = self.window.contentView;
-    CGFloat top = content.bounds.size.height - 44;
+    CGFloat top = content.bounds.size.height - 31;
 
-    self.devicePicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(18, top, 250, 28) pullsDown:NO];
+    self.devicePicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(42, top, 180, 28) pullsDown:NO];
     self.devicePicker.target = self;
     self.devicePicker.action = @selector(deviceSelectionChanged:);
     self.devicePicker.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.devicePicker];
 
-    self.layoutPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(276, top, 68, 28) pullsDown:NO];
+    self.layoutPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(228, top, 64, 28) pullsDown:NO];
     for (NSString *layout in @[@"1×1", @"1×2", @"2×1", @"2×2", @"2×3", @"3×2", @"3×3"]) [self.layoutPicker addItemWithTitle:layout];
     [self.layoutPicker selectItemAtIndex:3];
     self.layoutPicker.target = self;
@@ -383,38 +459,47 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     [content addSubview:self.layoutPicker];
 
     self.flipLayoutButton = [NSButton buttonWithTitle:@"⇄" target:self action:@selector(flipLayout:)];
-    self.flipLayoutButton.frame = NSMakeRect(348, top, 30, 28);
+    self.flipLayoutButton.frame = NSMakeRect(298, top, 28, 28);
     self.flipLayoutButton.toolTip = @"Поменять столбцы и строки";
     self.flipLayoutButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.flipLayoutButton];
 
-    self.rotationPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(384, top, 130, 28) pullsDown:NO];
+    self.rotationPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(332, top, 128, 28) pullsDown:NO];
     for (NSString *title in @[@"Поворот 0°", @"Поворот 90°", @"Поворот 180°", @"Поворот 270°"]) [self.rotationPicker addItemWithTitle:title];
     self.rotationPicker.target = self;
     self.rotationPicker.action = @selector(rotationChanged:);
     self.rotationPicker.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.rotationPicker];
 
-    self.lutToggleButton = [NSButton buttonWithTitle:@"LUT выкл" target:self action:@selector(toggleLut:)];
-    self.lutToggleButton.frame = NSMakeRect(520, top, 70, 28);
-    self.lutToggleButton.enabled = NO;
-    self.lutToggleButton.autoresizingMask = NSViewMinYMargin;
-    [content addSubview:self.lutToggleButton];
-    self.loadLutButton = [NSButton buttonWithTitle:@"Загрузить…" target:self action:@selector(loadLut:)];
-    self.loadLutButton.frame = NSMakeRect(596, top, 82, 28);
-    self.loadLutButton.autoresizingMask = NSViewMinYMargin;
-    [content addSubview:self.loadLutButton];
-    self.clearLutButton = [NSButton buttonWithTitle:@"×" target:self action:@selector(clearLut:)];
-    self.clearLutButton.frame = NSMakeRect(682, top, 26, 28);
-    self.clearLutButton.toolTip = @"Удалить загруженный 3D LUT";
-    self.clearLutButton.enabled = NO;
-    self.clearLutButton.autoresizingMask = NSViewMinYMargin;
-    [content addSubview:self.clearLutButton];
+    self.lutPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(466, top, 112, 28) pullsDown:NO];
+    self.lutPicker.controlSize = NSControlSizeSmall;
+    self.lutPicker.font = [NSFont systemFontOfSize:11.0];
+    self.lutPicker.target = self;
+    self.lutPicker.action = @selector(lutPickerChanged:);
+    self.lutPicker.toolTip = @"Выбрать встроенный или загруженный 3D LUT";
+    self.lutPicker.autoresizingMask = NSViewMinYMargin;
+    [content addSubview:self.lutPicker];
+    [self rebuildLutPickerSelectingOff:YES builtin:-1 customID:nil];
     self.rangeModeButton = [NSButton buttonWithTitle:@"Полный" target:self action:@selector(toggleRangeMode:)];
-    self.rangeModeButton.frame = NSMakeRect(714, top, 76, 28);
+    self.rangeModeButton.frame = NSMakeRect(584, top, 70, 28);
     self.rangeModeButton.toolTip = @"Интерпретация уровней входного RGB: полный или видео 16–235";
     self.rangeModeButton.autoresizingMask = NSViewMinYMargin;
     [content addSubview:self.rangeModeButton];
+    self.presetsButton = [[NSButton alloc] initWithFrame:NSMakeRect(6, top, 30, 28)];
+    self.presetsButton.bezelStyle = NSBezelStyleRounded;
+    NSImage *presetIcon = [NSImage imageWithSystemSymbolName:@"rectangle.stack" accessibilityDescription:@"Пресеты"];
+    if (presetIcon) {
+        self.presetsButton.image = presetIcon;
+        self.presetsButton.imagePosition = NSImageOnly;
+        self.presetsButton.contentTintColor = NSColor.controlTextColor;
+    } else {
+        self.presetsButton.title = @"▤";
+    }
+    self.presetsButton.toolTip = @"Пресеты";
+    self.presetsButton.target = self;
+    self.presetsButton.action = @selector(showPresetsPopover:);
+    self.presetsButton.autoresizingMask = NSViewMinYMargin;
+    [content addSubview:self.presetsButton];
 
     self.statusLabel = [NSTextField labelWithString:@"Выберите устройство и начните preview."];
     self.statusLabel.frame = NSMakeRect(18, top - 30, content.bounds.size.width - 36, 20);
@@ -422,7 +507,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     // Keep status text available internally for diagnostics, but reserve no UI row.
 
-    self.gridContainer = [[NSView alloc] initWithFrame:NSMakeRect(6, 6, content.bounds.size.width - 12, content.bounds.size.height - 56)];
+    self.gridContainer = [[NSView alloc] initWithFrame:NSMakeRect(6, 6, content.bounds.size.width - 12, content.bounds.size.height - 43)];
     self.gridContainer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.gridContainer.postsFrameChangedNotifications = YES;
     [content addSubview:self.gridContainer];
@@ -441,6 +526,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     [NSApp activateIgnoringOtherApps:YES];
     [self refreshDevices];
     self.deviceRefreshTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 target:self selector:@selector(refreshDevices) userInfo:nil repeats:YES];
+    [self restoreLastSessionIfAvailable];
 }
 
 - (void)layoutChanged:(NSPopUpButton *)sender { (void)sender; [self buildGrid]; }
@@ -945,41 +1031,18 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     return result;
 }
 
-- (void)loadLut:(id)sender {
-    (void)sender;
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseFiles = YES;
-    panel.canChooseDirectories = NO;
-    panel.allowsMultipleSelection = NO;
-    UTType *cubeType = [UTType typeWithFilenameExtension:@"cube"];
-    if (cubeType) panel.allowedContentTypes = @[cubeType];
-    panel.title = @"Загрузить 3D LUT (.cube)";
-    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
-    NSData *fileData = [NSData dataWithContentsOfURL:panel.URL];
-    if (!fileData || fileData.length > 64 * 1024 * 1024) {
-        self.statusLabel.stringValue = @"Не удалось прочитать LUT или файл слишком велик (лимит 64 МБ).";
-        return;
-    }
-    NSString *text = [[NSString alloc] initWithData:fileData encoding:NSUTF8StringEncoding];
-    if (!text) {
-        self.statusLabel.stringValue = @"LUT должен быть текстовым UTF-8 файлом .cube.";
-        return;
-    }
+- (NSDictionary *)prepareLutFromText:(NSString *)text name:(NSString *)name error:(NSString **)error {
     dit::LutParseResult result = dit::parse_cube_lut(text.UTF8String);
     if (!result.lut) {
-        self.statusLabel.stringValue = [NSString stringWithFormat:@"LUT не загружен: %@.",
+        if (error) *error = [NSString stringWithFormat:@"LUT не загружен: %@.",
             [NSString stringWithUTF8String:result.error.c_str()]];
-        return;
+        return nil;
     }
     NSData *cubeData = [NSData dataWithBytes:result.lut->rgba.data()
         length:result.lut->rgba.size() * sizeof(float)];
-    CIFilter *cubeFilter = [CIFilter filterWithName:@"CIColorCube"];
-    [cubeFilter setValue:@(result.lut->dimension) forKey:@"inputCubeDimension"];
-    [cubeFilter setValue:cubeData forKey:@"inputCubeData"];
-    [cubeFilter setValue:[CIImage imageWithColor:CIColor.blackColor] forKey:kCIInputImageKey];
-    if (!cubeFilter || !cubeFilter.outputImage || !self.lutDomainKernel) {
-        self.statusLabel.stringValue = @"Core Image не смог подготовить этот 3D LUT.";
-        return;
+    if (!self.lutDomainKernel || !self.ciContext) {
+        if (error) *error = @"Core Image не смог подготовить этот 3D LUT.";
+        return nil;
     }
     CIVector *domainMin = [CIVector vectorWithX:result.lut->domain_min[0]
         Y:result.lut->domain_min[1] Z:result.lut->domain_min[2]];
@@ -994,38 +1057,248 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     }];
     CGImageRef probe = probeCube ? [self.ciContext createCGImage:probeCube fromRect:CGRectMake(0, 0, 1, 1)] : nullptr;
     if (!probe) {
-        self.statusLabel.stringValue = @"Core Image не может применить этот 3D LUT; активный LUT не изменён.";
-        return;
+        if (error) *error = @"Core Image не может применить этот 3D LUT; активный LUT не изменён.";
+        return nil;
     }
     CGImageRelease(probe);
+    return @{
+        @"cubeData": cubeData,
+        @"dimension": @(result.lut->dimension),
+        @"domainMin": domainMin,
+        @"domainMax": domainMax,
+        @"text": text ?: @"",
+        @"name": name.length ? name : @"LUT"
+    };
+}
+
+- (BOOL)loadLut:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    UTType *cubeType = [UTType typeWithFilenameExtension:@"cube"];
+    if (cubeType) panel.allowedContentTypes = @[cubeType];
+    panel.title = @"Загрузить свой 3D LUT (.cube)";
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return NO;
+    NSData *fileData = [NSData dataWithContentsOfURL:panel.URL];
+    if (!fileData || fileData.length > 64 * 1024 * 1024) {
+        self.statusLabel.stringValue = @"Не удалось прочитать LUT или файл слишком велик (лимит 64 МБ).";
+        return NO;
+    }
+    NSString *text = [[NSString alloc] initWithData:fileData encoding:NSUTF8StringEncoding];
+    if (!text) {
+        self.statusLabel.stringValue = @"LUT должен быть текстовым UTF-8 файлом .cube.";
+        return NO;
+    }
+    NSString *fileName = panel.URL.lastPathComponent ?: @"LUT.cube";
+    NSString *error = nil;
+    NSDictionary *prepared = [self prepareLutFromText:text name:fileName error:&error];
+    if (!prepared) {
+        self.statusLabel.stringValue = error ?: @"LUT не загружен.";
+        return NO;
+    }
+    NSString *customID = nil;
+    NSInteger existing = -1;
+    for (NSUInteger i = 0; i < self.customLuts.count; ++i) {
+        if ([self.customLuts[i][@"name"] isEqualToString:fileName]) {
+            customID = self.customLuts[i][@"id"];
+            existing = (NSInteger)i;
+            break;
+        }
+    }
+    if (!customID) customID = NSUUID.UUID.UUIDString;
+    NSDictionary *entry = @{@"id": customID, @"name": fileName, @"text": text};
+    if (existing >= 0) self.customLuts[(NSUInteger)existing] = entry;
+    else [self.customLuts addObject:entry];
+    self.currentCustomLutID = customID;
+    [self applyPreparedLut:prepared custom:YES];
+    [self rebuildLutPickerSelectingOff:NO builtin:-1 customID:customID];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Загружен 3D LUT: %@ · %u³", fileName, self.lutDimension];
+    return YES;
+}
+
+- (NSInteger)embeddedLutIndexForName:(NSString *)name {
+    if (!name.length) return -1;
+    const dit::EmbeddedLut *luts = dit::embedded_luts();
+    for (std::size_t i = 0; i < dit::embedded_lut_count(); ++i) {
+        NSString *fileName = [NSString stringWithUTF8String:luts[i].fileName];
+        NSString *stem = [NSString stringWithUTF8String:luts[i].name];
+        if ([fileName isEqualToString:name] || [stem isEqualToString:name]) return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (void)rebuildLutPickerSelectingOff:(BOOL)off builtin:(NSInteger)builtin customID:(NSString *)customID {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LUT"];
+    NSMenuItem *offItem = [[NSMenuItem alloc] initWithTitle:@"LUT выкл" action:nil keyEquivalent:@""];
+    offItem.representedObject = @{@"kind": @"off"};
+    [menu addItem:offItem];
+    const dit::EmbeddedLut *luts = dit::embedded_luts();
+    const std::size_t count = dit::embedded_lut_count();
+    if (count > 0) [menu addItem:NSMenuItem.separatorItem];
+    for (std::size_t i = 0; i < count; ++i) {
+        NSString *title = [NSString stringWithUTF8String:luts[i].name] ?: @"LUT";
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        item.representedObject = @{@"kind": @"builtin", @"index": @((NSInteger)i)};
+        item.toolTip = [NSString stringWithUTF8String:luts[i].fileName];
+        [menu addItem:item];
+    }
+    if (self.customLuts.count > 0) {
+        [menu addItem:NSMenuItem.separatorItem];
+        for (NSDictionary *entry in self.customLuts) {
+            NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry[@"name"] action:nil keyEquivalent:@""];
+            item.representedObject = @{@"kind": @"custom", @"id": entry[@"id"]};
+            item.toolTip = @"Загруженный файл";
+            [menu addItem:item];
+            NSMenuItem *deleteItem = [[NSMenuItem alloc] initWithTitle:@"Удалить…" action:nil keyEquivalent:@""];
+            deleteItem.representedObject = @{@"kind": @"delete", @"id": entry[@"id"]};
+            deleteItem.indentationLevel = 1;
+            [menu addItem:deleteItem];
+        }
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *loadItem = [[NSMenuItem alloc] initWithTitle:@"Загрузить свой LUT…" action:nil keyEquivalent:@""];
+    loadItem.representedObject = @{@"kind": @"load"};
+    [menu addItem:loadItem];
+    [self.lutPicker setMenu:menu];
+    NSMenuItem *selectedItem = offItem;
+    for (NSMenuItem *item in menu.itemArray) {
+        id rep = item.representedObject;
+        if (![rep isKindOfClass:NSDictionary.class]) continue;
+        NSString *kind = rep[@"kind"];
+        if (off && [kind isEqualToString:@"off"]) { selectedItem = item; break; }
+        if (!off && [kind isEqualToString:@"builtin"] && [rep[@"index"] integerValue] == builtin) { selectedItem = item; break; }
+        if (!off && [kind isEqualToString:@"custom"] && customID.length && [rep[@"id"] isEqualToString:customID]) { selectedItem = item; break; }
+    }
+    [self.lutPicker selectItem:selectedItem];
+}
+
+- (BOOL)applyPreparedLut:(NSDictionary *)prepared custom:(BOOL)custom {
+    if (!prepared) return NO;
     @synchronized(self) {
-        self.lutData = cubeData;
-        self.lutDimension = result.lut->dimension;
-        self.lutDomainMin = domainMin;
-        self.lutDomainMax = domainMax;
+        self.lutData = prepared[@"cubeData"];
+        self.lutDimension = [prepared[@"dimension"] unsignedIntValue];
+        self.lutDomainMin = prepared[@"domainMin"];
+        self.lutDomainMax = prepared[@"domainMax"];
+        self.lutSourceText = prepared[@"text"];
+        self.lutSourceName = prepared[@"name"];
+        self.lutIsCustom = custom;
         self.lutEnabled = YES;
         ++self.lutGeneration;
     }
     self.latestLutPreview = nil;
-    self.lutToggleButton.title = @"LUT вкл";
-    self.lutToggleButton.enabled = YES;
-    self.clearLutButton.enabled = YES;
-    for (NSUInteger index = 0; index < self.cells.count; ++index) [self updateCell:index];
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"Загружен 3D LUT: %@ · %u³", panel.URL.lastPathComponent,
-        result.lut->dimension];
-}
-
-- (void)toggleLut:(id)sender {
-    (void)sender;
-    @synchronized(self) {
-        if (!self.lutData) return;
-        self.lutEnabled = !self.lutEnabled;
-        ++self.lutGeneration;
-    }
-    self.lutToggleButton.title = self.lutEnabled ? @"LUT вкл" : @"LUT выкл";
     [self resetLatestCellImages];
     for (NSUInteger index = 0; index < self.cells.count; ++index) [self updateCell:index];
-    self.statusLabel.stringValue = self.lutEnabled ? @"3D LUT включён для preview и инструментов." : @"3D LUT отключён; исходный сигнал восстановлен.";
+    return YES;
+}
+
+- (void)lutPickerChanged:(NSPopUpButton *)sender {
+    id rep = sender.selectedItem.representedObject;
+    if (![rep isKindOfClass:NSDictionary.class]) return;
+    NSString *kind = rep[@"kind"];
+    if ([kind isEqualToString:@"off"]) {
+        @synchronized(self) {
+            if (!self.lutData) return;
+            self.lutEnabled = NO;
+            ++self.lutGeneration;
+        }
+        [self resetLatestCellImages];
+        for (NSUInteger index = 0; index < self.cells.count; ++index) [self updateCell:index];
+        self.statusLabel.stringValue = @"3D LUT отключён; исходный сигнал восстановлен.";
+        return;
+    }
+    if ([kind isEqualToString:@"builtin"]) {
+        NSInteger idx = [rep[@"index"] integerValue];
+        const std::size_t count = dit::embedded_lut_count();
+        if (idx < 0 || idx >= (NSInteger)count) return;
+        const dit::EmbeddedLut &lut = dit::embedded_luts()[(std::size_t)idx];
+        NSString *text = [[NSString alloc] initWithBytes:lut.text.data() length:lut.text.size() encoding:NSUTF8StringEncoding];
+        NSString *name = [NSString stringWithUTF8String:lut.fileName];
+        NSString *error = nil;
+        NSDictionary *prepared = [self prepareLutFromText:text name:name error:&error];
+        if (!prepared) {
+            self.statusLabel.stringValue = error ?: @"Не удалось применить встроенный LUT.";
+            [self rebuildLutPickerSelectingOff:!self.lutData builtin:-1 customID:nil];
+            return;
+        }
+        self.currentCustomLutID = nil;
+        [self applyPreparedLut:prepared custom:NO];
+        [self rebuildLutPickerSelectingOff:NO builtin:idx customID:nil];
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Выбран встроенный 3D LUT: %@ · %u³", name, self.lutDimension];
+        return;
+    }
+    if ([kind isEqualToString:@"custom"]) {
+        NSString *customID = rep[@"id"];
+        NSDictionary *entry = nil;
+        for (NSDictionary *candidate in self.customLuts) {
+            if ([candidate[@"id"] isEqualToString:customID]) { entry = candidate; break; }
+        }
+        if (!entry) return;
+        NSString *error = nil;
+        NSDictionary *prepared = [self prepareLutFromText:entry[@"text"] name:entry[@"name"] error:&error];
+        if (!prepared) {
+            self.statusLabel.stringValue = error ?: @"Не удалось применить LUT.";
+            return;
+        }
+        self.currentCustomLutID = customID;
+        [self applyPreparedLut:prepared custom:YES];
+        [self rebuildLutPickerSelectingOff:NO builtin:-1 customID:customID];
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"Выбран 3D LUT: %@ · %u³", entry[@"name"], self.lutDimension];
+        return;
+    }
+    if ([kind isEqualToString:@"load"]) {
+        if (![self loadLut:nil]) [self restoreLutPickerSelection];
+        return;
+    }
+    if ([kind isEqualToString:@"delete"]) {
+        NSString *customID = rep[@"id"];
+        NSInteger index = -1;
+        for (NSUInteger i = 0; i < self.customLuts.count; ++i) {
+            if ([self.customLuts[i][@"id"] isEqualToString:customID]) { index = (NSInteger)i; break; }
+        }
+        if (index < 0) { [self restoreLutPickerSelection]; return; }
+        NSDictionary *entry = self.customLuts[(NSUInteger)index];
+        NSString *name = entry[@"name"];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = @"Удалить свой LUT?";
+        alert.informativeText = [NSString stringWithFormat:@"Удалить «%@» из списка загруженных LUT?", name];
+        [alert addButtonWithTitle:@"Удалить"];
+        [alert addButtonWithTitle:@"Отмена"];
+        alert.buttons[0].hasDestructiveAction = YES;
+        if ([alert runModal] != NSAlertFirstButtonReturn) { [self restoreLutPickerSelection]; return; }
+        [self.customLuts removeObjectAtIndex:(NSUInteger)index];
+        if ([self.currentCustomLutID isEqualToString:customID]) {
+            self.currentCustomLutID = nil;
+            @synchronized(self) {
+                self.lutData = nil;
+                self.lutDimension = 0;
+                self.lutDomainMin = nil;
+                self.lutDomainMax = nil;
+                self.lutSourceText = nil;
+                self.lutSourceName = nil;
+                self.lutIsCustom = NO;
+                self.lutEnabled = NO;
+                ++self.lutGeneration;
+            }
+            [self resetLatestCellImages];
+            for (NSUInteger i = 0; i < self.cells.count; ++i) [self updateCell:i];
+            [self rebuildLutPickerSelectingOff:YES builtin:-1 customID:nil];
+        } else {
+            [self restoreLutPickerSelection];
+        }
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"LUT выгружен: %@", name];
+        return;
+    }
+}
+
+- (void)restoreLutPickerSelection {
+    BOOL off = !(self.lutData && self.lutEnabled);
+    NSInteger builtin = [self embeddedLutIndexForName:self.lutSourceName];
+    BOOL custom = self.lutIsCustom && self.currentCustomLutID.length && builtin < 0;
+    [self rebuildLutPickerSelectingOff:off builtin:(custom ? -1 : builtin)
+        customID:(custom ? self.currentCustomLutID : nil)];
 }
 
 - (void)toggleRangeMode:(id)sender {
@@ -1039,22 +1312,964 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     for (NSUInteger index = 0; index < self.cells.count; ++index) [self updateCell:index];
 }
 
-- (void)clearLut:(id)sender {
+- (NSURL *)presetsDirectoryURL {
+    NSURL *base = [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
+        inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
+    NSURL *dir = [base URLByAppendingPathComponent:@"DIT Studio/Presets" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+- (NSArray<NSURL *> *)localPresetURLs {
+    NSArray<NSURL *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[self presetsDirectoryURL]
+        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    NSMutableArray<NSURL *> *result = [NSMutableArray array];
+    for (NSURL *url in items) {
+        if ([url.pathExtension.lowercaseString isEqualToString:@"ditpreset"] &&
+            [[NSFileManager defaultManager] fileExistsAtPath:url.path]) [result addObject:url];
+    }
+    [result sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [[self presetDisplayNameForURL:a] localizedCaseInsensitiveCompare:[self presetDisplayNameForURL:b]];
+    }];
+    return result;
+}
+
+- (NSString *)presetDisplayNameForURL:(NSURL *)url {
+    std::vector<uint8_t> data;
+    std::string error;
+    if (dit::read_zip_entry(url.path.fileSystemRepresentation, "preset.json", data, error)) {
+        NSData *jsonData = [NSData dataWithBytes:data.data() length:data.size()];
+        id object = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+        if ([object isKindOfClass:NSDictionary.class]) {
+            id name = ((NSDictionary *)object)[@"name"];
+            if ([name isKindOfClass:NSString.class] && [(NSString *)name length]) return name;
+        }
+    }
+    return url.URLByDeletingPathExtension.lastPathComponent ?: @"Пресет";
+}
+
+- (void)showPresetError:(NSString *)message {
+    self.statusLabel.stringValue = message;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Пресет не изменён";
+    alert.informativeText = message ?: @"Не удалось обработать пресет.";
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+}
+
+static NSButton *DITPresetIconButton(NSString *symbol, NSString *fallback, NSString *tooltip, id target, SEL action, NSInteger tag) {
+    NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 26, 26)];
+    button.bordered = NO;
+    button.target = target;
+    button.action = action;
+    button.tag = tag;
+    button.toolTip = tooltip;
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tooltip];
+    if (image) {
+        button.image = image;
+        button.imagePosition = NSImageOnly;
+        button.imageScaling = NSImageScaleProportionallyDown;
+        button.contentTintColor = NSColor.labelColor;
+    } else {
+        button.title = fallback;
+        button.font = [NSFont systemFontOfSize:13.0];
+    }
+    return button;
+}
+
+- (void)showPresetsPopover:(NSButton *)sender {
+    [self showPresetsPopoverForButton:sender];
+}
+
+- (void)rebuildPresetsPopover {
+    if (!self.presetsButton) return;
+    [self.presetsPopover close];
+    self.presetsPopover = nil;
+    __weak DeviceListDelegate *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf showPresetsPopoverForButton:weakSelf.presetsButton]; });
+}
+
+- (void)showPresetsPopoverForButton:(NSButton *)button {
+    if (!button) return;
+    if (self.presetsPopover) { [self.presetsPopover close]; self.presetsPopover = nil; }
+    self.presetFileURLs = [self localPresetURLs];
+    const CGFloat width = 360.0, rowHeight = 44.0, footerHeight = 38.0;
+    const NSUInteger count = self.presetFileURLs.count;
+    const CGFloat visibleRows = MIN((CGFloat)MAX(1, (NSInteger)count), 6.0);
+    const CGFloat listHeight = count ? visibleRows * rowHeight + 10.0 : 40.0;
+    const CGFloat height = listHeight + footerHeight;
+    NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    if (count == 0) {
+        NSTextField *empty = [NSTextField labelWithString:@"Пока нет пресетов"];
+        empty.frame = NSMakeRect(12, footerHeight + 10, width - 24, 20);
+        empty.font = [NSFont systemFontOfSize:12.0];
+        empty.textColor = NSColor.secondaryLabelColor;
+        [content addSubview:empty];
+    } else {
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, footerHeight, width, listHeight)];
+        scroll.drawsBackground = NO;
+        scroll.hasVerticalScroller = YES;
+        scroll.autohidesScrollers = YES;
+        scroll.borderType = NSNoBorder;
+        DITFlippedView *document = [[DITFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, count * rowHeight + 10.0)];
+        for (NSUInteger i = 0; i < count; ++i) {
+            NSURL *url = self.presetFileURLs[i];
+            NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(10, 12 + i * rowHeight, width - 20, rowHeight - 6)];
+            row.wantsLayer = YES;
+            row.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
+            row.layer.cornerRadius = 7.0;
+            row.layer.borderWidth = 0.5;
+            row.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+            NSButton *apply = [NSButton buttonWithTitle:[self presetDisplayNameForURL:url]
+                target:self action:@selector(applyPresetRow:)];
+            apply.frame = NSMakeRect(8, 0, CGRectGetWidth(row.bounds) - 98, CGRectGetHeight(row.bounds));
+            apply.bordered = NO;
+            apply.alignment = NSTextAlignmentLeft;
+            apply.font = [NSFont systemFontOfSize:13.0];
+            apply.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            apply.tag = (NSInteger)i;
+            apply.toolTip = @"Применить пресет";
+            [row addSubview:apply];
+            NSButton *renameButton = DITPresetIconButton(@"pencil", @"✎", @"Переименовать пресет…",
+                self, @selector(renamePresetRow:), (NSInteger)i);
+            renameButton.frame = NSMakeRect(CGRectGetWidth(row.bounds) - 86, 6, 26, 26);
+            [row addSubview:renameButton];
+            NSButton *exportButton = DITPresetIconButton(@"square.and.arrow.up", @"↥", @"Экспортировать пресет в файл…",
+                self, @selector(exportPresetRow:), (NSInteger)i);
+            exportButton.frame = NSMakeRect(CGRectGetWidth(row.bounds) - 58, 6, 26, 26);
+            [row addSubview:exportButton];
+            NSButton *deleteButton = DITPresetIconButton(@"trash", @"🗑", @"Удалить пресет…",
+                self, @selector(deletePresetRow:), (NSInteger)i);
+            deleteButton.frame = NSMakeRect(CGRectGetWidth(row.bounds) - 30, 6, 26, 26);
+            [row addSubview:deleteButton];
+            [document addSubview:row];
+        }
+        scroll.documentView = document;
+        [content addSubview:scroll];
+    }
+    NSButton *save = [NSButton buttonWithTitle:@"Сохранить текущую…" target:self action:@selector(saveCurrentPresetAction:)];
+    save.frame = NSMakeRect(8, 5, 170, 28);
+    save.bezelStyle = NSBezelStyleRounded;
+    save.controlSize = NSControlSizeSmall;
+    save.font = [NSFont systemFontOfSize:11.0];
+    [content addSubview:save];
+    NSButton *import = [NSButton buttonWithTitle:@"Импортировать…" target:self action:@selector(importPresetAction:)];
+    import.frame = NSMakeRect(184, 5, 168, 28);
+    import.bezelStyle = NSBezelStyleRounded;
+    import.controlSize = NSControlSizeSmall;
+    import.font = [NSFont systemFontOfSize:11.0];
+    [content addSubview:import];
+    NSViewController *controller = [[NSViewController alloc] init];
+    controller.view = content;
+    NSPopover *popover = [[NSPopover alloc] init];
+    popover.contentViewController = controller;
+    popover.behavior = NSPopoverBehaviorTransient;
+    popover.animates = YES;
+    self.presetsPopover = popover;
+    [popover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
+}
+
+- (void)saveCurrentPresetAction:(id)sender {
     (void)sender;
+    NSAlert *prompt = [[NSAlert alloc] init];
+    prompt.messageText = @"Сохранить пресет";
+    prompt.informativeText = self.currentPresetName.length ? @"Имя текущего пресета:" : @"Введите имя нового пресета:";
+    [prompt addButtonWithTitle:@"Сохранить"];
+    [prompt addButtonWithTitle:@"Отмена"];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    field.stringValue = self.currentPresetName.length ? self.currentPresetName : @"Новый пресет";
+    prompt.accessoryView = field;
+    prompt.window.initialFirstResponder = field;
+    if ([prompt runModal] != NSAlertFirstButtonReturn) return;
+    NSString *name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length) { [self showPresetError:@"Имя пресета не может быть пустым."]; return; }
+    NSURL *destination = [[self presetsDirectoryURL] URLByAppendingPathComponent:DITPresetFileName(name)];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:destination.path]) {
+        NSAlert *replace = [[NSAlert alloc] init];
+        replace.messageText = @"Пресет уже существует";
+        replace.informativeText = [NSString stringWithFormat:@"Заменить пресет «%@»?", name];
+        [replace addButtonWithTitle:@"Заменить"];
+        [replace addButtonWithTitle:@"Отмена"];
+        replace.buttons[0].hasDestructiveAction = YES;
+        if ([replace runModal] != NSAlertFirstButtonReturn) return;
+    }
+    NSString *error = nil;
+    if (![self writePresetToURL:destination name:name error:&error]) { [self showPresetError:error]; return; }
+    self.currentPresetName = name;
+    [self saveLastSession];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Сохранён пресет: %@", name];
+    [self rebuildPresetsPopover];
+}
+
+- (void)importPresetAction:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    UTType *presetType = [UTType typeWithFilenameExtension:@"ditpreset"];
+    if (presetType) panel.allowedContentTypes = @[presetType];
+    panel.title = @"Импортировать пресет (.ditpreset)";
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSString *error = nil;
+    NSDictionary *prepared = [self preparedPresetFromURL:panel.URL error:&error];
+    if (!prepared) { [self showPresetError:error]; return; }
+    NSString *name = prepared[@"name"] ?: @"Пресет";
+    NSURL *destination = [[self presetsDirectoryURL] URLByAppendingPathComponent:DITPresetFileName(name)];
+    BOOL replaceExisting = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:destination.path]) {
+        NSAlert *conflict = [[NSAlert alloc] init];
+        conflict.messageText = @"Пресет с таким именем уже есть";
+        conflict.informativeText = [NSString stringWithFormat:@"Что сделать с пресетом «%@»?", name];
+        [conflict addButtonWithTitle:@"Заменить"];
+        [conflict addButtonWithTitle:@"Сохранить копию"];
+        [conflict addButtonWithTitle:@"Отмена"];
+        NSModalResponse response = [conflict runModal];
+        if (response == NSAlertThirdButtonReturn) return;
+        if (response == NSAlertFirstButtonReturn) {
+            replaceExisting = YES;
+        } else {
+            NSString *base = destination.URLByDeletingPathExtension.lastPathComponent;
+            NSUInteger suffix = 2;
+            do {
+                destination = [[self presetsDirectoryURL] URLByAppendingPathComponent:
+                    [NSString stringWithFormat:@"%@ (%lu).ditpreset", base, (unsigned long)suffix++]];
+            } while ([[NSFileManager defaultManager] fileExistsAtPath:destination.path]);
+        }
+    }
+    if (replaceExisting) [[NSFileManager defaultManager] removeItemAtURL:destination error:nil];
+    NSError *copyError = nil;
+    if (![[NSFileManager defaultManager] copyItemAtURL:panel.URL toURL:destination error:&copyError]) {
+        [self showPresetError:copyError.localizedDescription ?: @"Не удалось скопировать пресет в библиотеку."];
+        return;
+    }
+    if (![self applyPreparedPreset:prepared error:&error]) {
+        [self showPresetError:error];
+        return;
+    }
+    self.currentPresetName = name;
+    [self saveLastSession];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Импортирован и применён пресет: %@", name];
+    [self rebuildPresetsPopover];
+}
+
+- (NSURL *)presetURLForRowTag:(NSInteger)tag {
+    if (tag < 0 || tag >= (NSInteger)self.presetFileURLs.count) return nil;
+    return self.presetFileURLs[(NSUInteger)tag];
+}
+
+- (void)applyPresetRow:(NSButton *)sender {
+    NSURL *url = [self presetURLForRowTag:sender.tag];
+    if (!url) return;
+    NSString *error = nil;
+    NSDictionary *prepared = [self preparedPresetFromURL:url error:&error];
+    if (!prepared) { [self showPresetError:error]; return; }
+    if (![self applyPreparedPreset:prepared error:&error]) { [self showPresetError:error]; return; }
+    [self.presetsPopover close];
+    self.presetsPopover = nil;
+    [self saveLastSession];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Применён пресет: %@", prepared[@"name"] ?: url.lastPathComponent];
+}
+
+- (void)renamePresetRow:(NSButton *)sender {
+    NSURL *url = [self presetURLForRowTag:sender.tag];
+    if (!url) return;
+    NSString *oldName = [self presetDisplayNameForURL:url];
+    NSAlert *prompt = [[NSAlert alloc] init];
+    prompt.messageText = @"Переименовать пресет";
+    prompt.informativeText = @"Введите новое имя пресета:";
+    [prompt addButtonWithTitle:@"Переименовать"];
+    [prompt addButtonWithTitle:@"Отмена"];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    field.stringValue = oldName;
+    prompt.accessoryView = field;
+    prompt.window.initialFirstResponder = field;
+    if ([prompt runModal] != NSAlertFirstButtonReturn) return;
+    NSString *newName = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!newName.length) { [self showPresetError:@"Имя пресета не может быть пустым."]; return; }
+    if ([newName isEqualToString:oldName]) return;
+    std::vector<dit::ZipEntry> entries;
+    std::string readError;
+    if (!dit::read_zip(url.path.fileSystemRepresentation, entries, readError)) {
+        [self showPresetError:[NSString stringWithFormat:@"Не удалось открыть пресет: %@",
+            [NSString stringWithUTF8String:readError.c_str()]]];
+        return;
+    }
+    BOOL updatedManifest = NO;
+    for (dit::ZipEntry &entry : entries) {
+        if (entry.name != "preset.json") continue;
+        NSData *jsonData = [NSData dataWithBytes:entry.data.data() length:entry.data.size()];
+        id object = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+        if (![object isKindOfClass:NSDictionary.class]) break;
+        NSMutableDictionary *manifest = [(NSDictionary *)object mutableCopy];
+        manifest[@"name"] = newName;
+        NSData *updated = [NSJSONSerialization dataWithJSONObject:manifest
+            options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+        if (!updated) break;
+        entry.data.assign(static_cast<const uint8_t *>(updated.bytes),
+            static_cast<const uint8_t *>(updated.bytes) + updated.length);
+        updatedManifest = YES;
+        break;
+    }
+    if (!updatedManifest) {
+        [self showPresetError:@"В пресете отсутствует корректный preset.json."];
+        return;
+    }
+    NSURL *destination = [[self presetsDirectoryURL] URLByAppendingPathComponent:DITPresetFileName(newName)];
+    BOOL samePath = [destination.path isEqualToString:url.path];
+    if (!samePath && [[NSFileManager defaultManager] fileExistsAtPath:destination.path]) {
+        NSAlert *replace = [[NSAlert alloc] init];
+        replace.messageText = @"Пресет уже существует";
+        replace.informativeText = [NSString stringWithFormat:@"Заменить пресет «%@»?", newName];
+        [replace addButtonWithTitle:@"Заменить"];
+        [replace addButtonWithTitle:@"Отмена"];
+        replace.buttons[0].hasDestructiveAction = YES;
+        if ([replace runModal] != NSAlertFirstButtonReturn) return;
+    }
+    NSString *tempPath = [[[self presetsDirectoryURL] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@".rename.%@.tmp", NSUUID.UUID.UUIDString]] path];
+    std::string writeError;
+    if (!dit::write_zip(tempPath.fileSystemRepresentation, entries, writeError)) {
+        [self showPresetError:[NSString stringWithFormat:@"Не удалось переименовать пресет: %@",
+            [NSString stringWithUTF8String:writeError.c_str()]]];
+        std::remove(tempPath.fileSystemRepresentation);
+        return;
+    }
+    if (std::rename(tempPath.fileSystemRepresentation, destination.path.fileSystemRepresentation) != 0) {
+        [self showPresetError:@"Не удалось сохранить переименованный пресет."];
+        std::remove(tempPath.fileSystemRepresentation);
+        return;
+    }
+    if (!samePath) [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    if ([self.currentPresetName isEqualToString:oldName]) self.currentPresetName = newName;
+    [self saveLastSession];
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Пресет переименован: %@", newName];
+    [self rebuildPresetsPopover];
+}
+
+- (void)exportPresetRow:(NSButton *)sender {
+    NSURL *url = [self presetURLForRowTag:sender.tag];
+    if (!url) return;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.title = @"Экспортировать пресет";
+    panel.nameFieldStringValue = url.lastPathComponent;
+    UTType *presetType = [UTType typeWithFilenameExtension:@"ditpreset"];
+    if (presetType) panel.allowedContentTypes = @[presetType];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:panel.URL.path])
+        [[NSFileManager defaultManager] removeItemAtURL:panel.URL error:nil];
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] copyItemAtURL:url toURL:panel.URL error:&error]) {
+        [self showPresetError:error.localizedDescription ?: @"Не удалось экспортировать пресет."];
+        return;
+    }
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Пресет экспортирован: %@", panel.URL.path];
+}
+
+- (void)deletePresetRow:(NSButton *)sender {
+    NSURL *url = [self presetURLForRowTag:sender.tag];
+    if (!url) return;
+    NSString *presetName = [self presetDisplayNameForURL:url];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Удалить пресет?";
+    alert.informativeText = [NSString stringWithFormat:@"Удалить «%@» из локальной библиотеки?", presetName];
+    [alert addButtonWithTitle:@"Удалить"];
+    [alert addButtonWithTitle:@"Отмена"];
+    alert.buttons[0].hasDestructiveAction = YES;
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] removeItemAtURL:url error:&error]) {
+        [self showPresetError:error.localizedDescription ?: @"Не удалось удалить пресет."];
+        return;
+    }
+    if ([self.currentPresetName isEqualToString:presetName]) self.currentPresetName = nil;
+    [self saveLastSession];
+    [self rebuildPresetsPopover];
+}
+
+static BOOL DITPresetNumber(NSDictionary *dictionary, NSString *key, double *out) {
+    id value = dictionary[key];
+    if (![value isKindOfClass:NSNumber.class]) return NO;
+    double number = [value doubleValue];
+    if (!std::isfinite(number)) return NO;
+    *out = number;
+    return YES;
+}
+
+static NSNumber *DITPresetClampedSetting(NSString *key, id value, NSNumber *fallback) {
+    if (![value isKindOfClass:NSNumber.class]) return fallback;
+    double v = [value doubleValue];
+    if (!std::isfinite(v)) return fallback;
+    if ([key isEqualToString:@"skinHue"]) v = std::clamp(v, 0.0, 60.0);
+    else if ([key isEqualToString:@"skinMagenta"] || [key isEqualToString:@"skinGreen"]) v = std::clamp(v, 1.0, 90.0);
+    else if ([key isEqualToString:@"skinTolerance"]) v = std::clamp(v, 0.0, 45.0);
+    else if ([key isEqualToString:@"skinSatMin"] || [key isEqualToString:@"lumaLow"] || [key isEqualToString:@"lumaHigh"] ||
+             [key isEqualToString:@"rangeLow"] || [key isEqualToString:@"rangeHigh"]) v = std::clamp(v, 0.0, 1.0);
+    else if ([key isEqualToString:@"greenPosition"]) v = std::clamp(v, 0.05, 0.95);
+    else if ([key isEqualToString:@"gamma"]) v = std::clamp(v, 0.1, 4.0);
+    else if ([key isEqualToString:@"paradeGamma"]) v = std::clamp(v, 0.5, 6.0);
+    else if ([key isEqualToString:@"paradeGridBrightness"] || [key isEqualToString:@"scopeGridBrightness"]) v = std::clamp(v, 0.0, 2.0);
+    else if ([key isEqualToString:@"paradeDataBrightness"] || [key isEqualToString:@"scopeDataBrightness"]) v = std::clamp(v, 0.0, 6.0);
+    else if ([key isEqualToString:@"scopeZoom"]) v = std::clamp(v, 1.0, 2.0);
+    else return fallback;
+    return @(v);
+}
+
+static BOOL DITSafeArchivePath(NSString *name) {
+    if (!name.length || [name hasPrefix:@"/"] || [name containsString:@"\\"] || [name containsString:@":"]) return NO;
+    for (NSString *component in [name componentsSeparatedByString:@"/"]) {
+        if (!component.length || [component isEqualToString:@"."] || [component isEqualToString:@".."]) return NO;
+    }
+    return YES;
+}
+
+static BOOL DITLayoutAllowed(NSInteger columns, NSInteger rows) {
+    return (columns == 1 && rows == 1) || (columns == 1 && rows == 2) || (columns == 2 && rows == 1) ||
+        (columns == 2 && rows == 2) || (columns == 2 && rows == 3) || (columns == 3 && rows == 2) ||
+        (columns == 3 && rows == 3);
+}
+
+static NSInteger DITLayoutPickerIndex(NSInteger columns, NSInteger rows) {
+    if (columns == 1 && rows == 1) return 0;
+    if (columns == 1 && rows == 2) return 1;
+    if (columns == 2 && rows == 1) return 2;
+    if (columns == 2 && rows == 2) return 3;
+    if (columns == 2 && rows == 3) return 4;
+    if (columns == 3 && rows == 2) return 5;
+    if (columns == 3 && rows == 3) return 6;
+    return 3;
+}
+
+- (NSURL *)lastSessionURL {
+    NSURL *base = [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory
+        inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
+    NSURL *dir = [base URLByAppendingPathComponent:@"DIT Studio/Session" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"last.ditpreset"];
+}
+
+- (void)saveLastSession {
+    NSString *name = self.currentPresetName.length ? self.currentPresetName : @"Текущая конфигурация";
+    NSString *error = nil;
+    [self writePresetToURL:[self lastSessionURL] name:name error:&error];
+}
+
+- (void)restoreLastSessionIfAvailable {
+    NSURL *url = [self lastSessionURL];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:url.path]) return;
+    NSString *error = nil;
+    NSDictionary *prepared = [self preparedPresetFromURL:url error:&error];
+    if (!prepared) return;
+    [self applyPreparedPreset:prepared error:&error];
+}
+
+- (BOOL)writePresetToURL:(NSURL *)url name:(NSString *)presetName error:(NSString **)error {
+    NSMutableDictionary<NSString *, NSData *> *assetData = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *assetNames = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSValue *, NSString *> *imageAssets = [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *references = [NSMutableArray array];
+    NSMutableSet<NSString *> *referenceAssets = [NSMutableSet set];
+    __block NSUInteger totalAssetBytes = 0;
+    __block NSString *exportError = nil;
+    NSString *(^assetForImage)(NSImage *, NSString *) = ^NSString *(NSImage *image, NSString *displayName) {
+        if (!image || exportError) return nil;
+        NSData *png = DITPNGDataFromImage(image);
+        if (!png.length) { exportError = @"Не удалось подготовить изображение референса для пресета."; return nil; }
+        if (totalAssetBytes + png.length > 200ull * 1024ull * 1024ull) {
+            exportError = @"Суммарный размер референсов превышает лимит 200 МБ.";
+            return nil;
+        }
+        NSString *asset = [@"assets/" stringByAppendingString:DITSHA256(png)];
+        asset = [asset stringByAppendingPathExtension:@"png"];
+        NSValue *pointer = [NSValue valueWithPointer:(__bridge const void *)image];
+        if (!imageAssets[pointer]) imageAssets[pointer] = asset;
+        if (!assetData[asset]) {
+            assetData[asset] = png;
+            assetNames[asset] = displayName.length ? displayName : @"Референс";
+            totalAssetBytes += png.length;
+        }
+        if (![referenceAssets containsObject:asset]) {
+            [referenceAssets addObject:asset];
+            [references addObject:@{@"asset": asset, @"name": displayName.length ? displayName : @"Референс"}];
+        }
+        return asset;
+    };
+    for (NSDictionary *entry in self.referenceLibrary) {
+        NSImage *image = entry[@"image"];
+        if (image) assetForImage(image, entry[@"name"] ?: @"Референс");
+        if (exportError) { if (error) *error = exportError; return NO; }
+    }
+    NSMutableArray<NSDictionary *> *cells = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 9; ++i) {
+        NSMutableDictionary *cell = [NSMutableDictionary dictionary];
+        cell[@"mode"] = i < self.cellModes.count ? self.cellModes[i] : @0;
+        cell[@"settings"] = i < self.cellToolSettings.count ? [self.cellToolSettings[i] copy] : DITDefaultCellSettings();
+        id image = i < self.cellReferenceImages.count ? self.cellReferenceImages[i] : NSNull.null;
+        if (image != NSNull.null && [image isKindOfClass:NSImage.class]) {
+            NSValue *pointer = [NSValue valueWithPointer:(__bridge const void *)image];
+            NSString *asset = imageAssets[pointer];
+            if (!asset) asset = assetForImage(image, @"Референс");
+            if (exportError) { if (error) *error = exportError; return NO; }
+            cell[@"reference"] = asset ?: NSNull.null;
+        } else {
+            cell[@"reference"] = NSNull.null;
+        }
+        NSView *view = i < self.cells.count ? self.cells[i] : nil;
+        CALayer *layer = i < self.cellImageLayers.count ? self.cellImageLayers[i] : nil;
+        CGFloat width = layer ? MAX(1.0, CGRectGetWidth(layer.bounds)) : 1.0;
+        CGFloat height = layer ? MAX(1.0, CGRectGetHeight(layer.bounds)) : 1.0;
+        NSPoint offset = i < self.cellZoomOffsets.count ? self.cellZoomOffsets[i].pointValue : NSZeroPoint;
+        (void)view;
+        cell[@"zoom"] = @{
+            @"enabled": @(i < self.cellZoomEnabled.count && self.cellZoomEnabled[i].boolValue),
+            @"scale": @(i < self.cellZoomScales.count ? [self.cellZoomScales[i] doubleValue] : 2.0),
+            @"offsetX": @(offset.x / width),
+            @"offsetY": @(offset.y / height)
+        };
+        [cells addObject:cell];
+    }
+    NSMutableDictionary *manifest = [NSMutableDictionary dictionary];
+    manifest[@"format"] = @"dit.preset";
+    manifest[@"version"] = @1;
+    manifest[@"appVersion"] = @(dit::app_version());
+    manifest[@"appBuild"] = @(dit::app_build_number());
+    NSRect frame = self.window.frame;
+    manifest[@"window"] = @{@"x": @(frame.origin.x), @"y": @(frame.origin.y),
+        @"width": @(frame.size.width), @"height": @(frame.size.height)};
+    manifest[@"layout"] = @{@"columns": @(self.layoutColumns), @"rows": @(self.layoutRows)};
+    manifest[@"rotationDegrees"] = @(self.rotationDegrees);
+    manifest[@"videoRange"] = @(self.videoRangeEnabled);
+    NSDictionary *lutManifest = nil;
+    if (self.lutSourceText.length) {
+        NSData *lutTextData = [self.lutSourceText dataUsingEncoding:NSUTF8StringEncoding];
+        if (lutTextData.length > 64ull * 1024ull * 1024ull) { if (error) *error = @"LUT превышает лимит 64 МБ."; return NO; }
+        if (totalAssetBytes + lutTextData.length > 220ull * 1024ull * 1024ull) {
+            if (error) *error = @"Суммарный размер ассетов пресета превышает лимит."; return NO;
+        }
+        NSString *asset = [@"assets/" stringByAppendingString:DITSHA256(lutTextData)];
+        asset = [asset stringByAppendingPathExtension:@"cube"];
+        assetData[asset] = lutTextData;
+        totalAssetBytes += lutTextData.length;
+        lutManifest = @{@"asset": asset, @"enabled": @(self.lutEnabled), @"name": self.lutSourceName ?: @"LUT"};
+    }
+    if (lutManifest) manifest[@"lut"] = lutManifest;
+    NSMutableArray<NSDictionary *> *customManifest = [NSMutableArray array];
+    for (NSDictionary *entry in self.customLuts) {
+        NSString *name = entry[@"name"];
+        NSString *text = entry[@"text"];
+        NSData *textData = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!name.length || !textData.length) continue;
+        if (textData.length > 64ull * 1024ull * 1024ull) { if (error) *error = @"LUT превышает лимит 64 МБ."; return NO; }
+        NSString *asset = [@"assets/" stringByAppendingString:DITSHA256(textData)];
+        asset = [asset stringByAppendingPathExtension:@"cube"];
+        if (!assetData[asset]) {
+            if (totalAssetBytes + textData.length > 220ull * 1024ull * 1024ull) {
+                if (error) *error = @"Суммарный размер ассетов пресета превышает лимит."; return NO;
+            }
+            assetData[asset] = textData;
+            totalAssetBytes += textData.length;
+        }
+        [customManifest addObject:@{@"name": name, @"asset": asset}];
+    }
+    if (customManifest.count) manifest[@"customLuts"] = customManifest;
+    manifest[@"references"] = references;
+    manifest[@"cells"] = cells;
+    if (self.selectedDevice.uniqueID.length) {
+        manifest[@"camera"] = @{@"uniqueID": self.selectedDevice.uniqueID,
+            @"name": self.selectedDevice.localizedName ?: @""};
+    }
+    manifest[@"name"] = presetName.length ? presetName : @"Пресет";
+    NSData *json = [NSJSONSerialization dataWithJSONObject:manifest
+        options:(NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys) error:nil];
+    if (!json) { if (error) *error = @"Не удалось сформировать описание пресета."; return NO; }
+    std::vector<dit::ZipEntry> entries;
+    dit::ZipEntry presetEntry;
+    presetEntry.name = "preset.json";
+    presetEntry.data.assign(static_cast<const uint8_t *>(json.bytes),
+        static_cast<const uint8_t *>(json.bytes) + json.length);
+    entries.push_back(std::move(presetEntry));
+    NSArray<NSString *> *sortedAssets = [assetData.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *asset in sortedAssets) {
+        NSData *data = assetData[asset];
+        dit::ZipEntry entry;
+        entry.name = asset.UTF8String;
+        entry.data.assign(static_cast<const uint8_t *>(data.bytes),
+            static_cast<const uint8_t *>(data.bytes) + data.length);
+        entries.push_back(std::move(entry));
+    }
+    NSURL *directory = url.URLByDeletingLastPathComponent;
+    [[NSFileManager defaultManager] createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *tempPath = [[directory URLByAppendingPathComponent:
+        [NSString stringWithFormat:@".%@.%@.tmp", url.lastPathComponent, NSUUID.UUID.UUIDString]] path];
+    std::string zipError;
+    if (!dit::write_zip(tempPath.fileSystemRepresentation, entries, zipError)) {
+        if (error) *error = [NSString stringWithFormat:@"Не удалось записать пресет: %@",
+            [NSString stringWithUTF8String:zipError.c_str()]];
+        std::remove(tempPath.fileSystemRepresentation);
+        return NO;
+    }
+    if (std::rename(tempPath.fileSystemRepresentation, url.path.fileSystemRepresentation) != 0) {
+        if (error) *error = @"Не удалось сохранить файл пресета.";
+        std::remove(tempPath.fileSystemRepresentation);
+        return NO;
+    }
+    return YES;
+}
+
+- (NSDictionary *)preparedPresetFromURL:(NSURL *)url error:(NSString **)error {
+    std::vector<dit::ZipEntry> entries;
+    std::string zipError;
+    if (!dit::read_zip(url.path.fileSystemRepresentation, entries, zipError)) {
+        if (error) *error = [NSString stringWithFormat:@"Файл пресета повреждён или не является архивом: %@",
+            [NSString stringWithUTF8String:zipError.c_str()]];
+        return nil;
+    }
+    NSMutableDictionary<NSString *, NSData *> *entryData = [NSMutableDictionary dictionary];
+    for (const dit::ZipEntry &entry : entries) {
+        NSString *name = [NSString stringWithUTF8String:entry.name.c_str()];
+        if (!name || !DITSafeArchivePath(name)) {
+            if (error) *error = @"Архив содержит недопустимый путь файла.";
+            return nil;
+        }
+        entryData[name] = [NSData dataWithBytes:entry.data.data() length:entry.data.size()];
+    }
+    NSData *manifestData = entryData[@"preset.json"];
+    if (!manifestData) { if (error) *error = @"В пресете нет preset.json."; return nil; }
+    id object = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil];
+    if (![object isKindOfClass:NSDictionary.class]) { if (error) *error = @"Некорректный JSON пресета."; return nil; }
+    NSDictionary *manifest = object;
+    if (![manifest[@"format"] isEqual:@"dit.preset"]) { if (error) *error = @"Неизвестный формат пресета."; return nil; }
+    double version = 0;
+    if (!DITPresetNumber(manifest, @"version", &version) || version != 1.0) {
+        if (error) *error = @"Неизвестная версия формата пресета.";
+        return nil;
+    }
+    NSString *name = [manifest[@"name"] isKindOfClass:NSString.class] && [(NSString *)manifest[@"name"] length]
+        ? manifest[@"name"] : @"Пресет";
+    NSDictionary *window = [manifest[@"window"] isKindOfClass:NSDictionary.class] ? manifest[@"window"] : nil;
+    double wx = 0, wy = 0, ww = 1120, wh = 760;
+    if (!window || !DITPresetNumber(window, @"x", &wx) || !DITPresetNumber(window, @"y", &wy) ||
+        !DITPresetNumber(window, @"width", &ww) || !DITPresetNumber(window, @"height", &wh) || ww <= 0 || wh <= 0) {
+        if (error) *error = @"Повреждены параметры окна в пресете.";
+        return nil;
+    }
+    NSDictionary *layout = [manifest[@"layout"] isKindOfClass:NSDictionary.class] ? manifest[@"layout"] : nil;
+    double cols = 0, rows = 0;
+    if (!layout || !DITPresetNumber(layout, @"columns", &cols) || !DITPresetNumber(layout, @"rows", &rows) ||
+        std::floor(cols) != cols || std::floor(rows) != rows ||
+        !DITLayoutAllowed((NSInteger)cols, (NSInteger)rows)) {
+        if (error) *error = @"Некорректный лейаут в пресете.";
+        return nil;
+    }
+    double rotation = 0, range = 0;
+    if (!DITPresetNumber(manifest, @"rotationDegrees", &rotation) ||
+        (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270) ||
+        !DITPresetNumber(manifest, @"videoRange", &range)) {
+        if (error) *error = @"Некорректный поворот или диапазон в пресете.";
+        return nil;
+    }
+    NSMutableDictionary<NSString *, NSImage *> *imageByAsset = [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *references = [NSMutableArray array];
+    id refsObject = manifest[@"references"];
+    if (refsObject && ![refsObject isKindOfClass:NSArray.class]) {
+        if (error) *error = @"Повреждён список референсов в пресете.";
+        return nil;
+    }
+    for (id item in ([refsObject isKindOfClass:NSArray.class] ? refsObject : @[])) {
+        if (![item isKindOfClass:NSDictionary.class]) { if (error) *error = @"Повреждена запись референса."; return nil; }
+        NSDictionary *ref = item;
+        NSString *asset = [ref[@"asset"] isKindOfClass:NSString.class] ? ref[@"asset"] : nil;
+        if (!asset || ![asset hasPrefix:@"assets/"] || !DITSafeArchivePath(asset) || !entryData[asset]) {
+            if (error) *error = @"В пресете отсутствует файл референса.";
+            return nil;
+        }
+        NSImage *image = DITImageFromData(entryData[asset]);
+        if (!image) { if (error) *error = @"Не удалось декодировать изображение референса из пресета."; return nil; }
+        NSString *refName = [ref[@"name"] isKindOfClass:NSString.class] && [(NSString *)ref[@"name"] length]
+            ? ref[@"name"] : @"Референс";
+        imageByAsset[asset] = image;
+        [references addObject:@{@"asset": asset, @"name": refName, @"image": image}];
+    }
+    NSDictionary *preparedLut = nil;
+    id lutObject = manifest[@"lut"];
+    if (lutObject && lutObject != NSNull.null) {
+        if (![lutObject isKindOfClass:NSDictionary.class]) { if (error) *error = @"Повреждены параметры LUT."; return nil; }
+        NSDictionary *lut = lutObject;
+        NSString *asset = [lut[@"asset"] isKindOfClass:NSString.class] ? lut[@"asset"] : nil;
+        if (!asset || ![asset hasPrefix:@"assets/"] || !DITSafeArchivePath(asset) || !entryData[asset]) {
+            if (error) *error = @"В пресете отсутствует файл LUT.";
+            return nil;
+        }
+        NSString *text = [[NSString alloc] initWithData:entryData[asset] encoding:NSUTF8StringEncoding];
+        if (!text) { if (error) *error = @"LUT в пресете не является текстом UTF-8."; return nil; }
+        NSString *lutName = [lut[@"name"] isKindOfClass:NSString.class] ? lut[@"name"] : @"LUT";
+        NSString *lutError = nil;
+        NSDictionary *base = [self prepareLutFromText:text name:lutName error:&lutError];
+        if (!base) { if (error) *error = lutError ?: @"LUT из пресета не поддерживается."; return nil; }
+        NSMutableDictionary *prepared = [base mutableCopy];
+        double enabled = 0;
+        if (!DITPresetNumber(lut, @"enabled", &enabled)) { if (error) *error = @"Повреждён флаг LUT."; return nil; }
+        prepared[@"enabled"] = @(enabled != 0.0);
+        preparedLut = prepared;
+    }
+    NSMutableArray<NSDictionary *> *customLutsParsed = [NSMutableArray array];
+    id customLutsObject = manifest[@"customLuts"];
+    if (customLutsObject && customLutsObject != NSNull.null) {
+        if (![customLutsObject isKindOfClass:NSArray.class] || [(NSArray *)customLutsObject count] > 64) {
+            if (error) *error = @"Повреждён список пользовательских LUT.";
+            return nil;
+        }
+        for (id item in (NSArray *)customLutsObject) {
+            if (![item isKindOfClass:NSDictionary.class]) { if (error) *error = @"Повреждена запись пользовательского LUT."; return nil; }
+            NSDictionary *custom = item;
+            NSString *asset = [custom[@"asset"] isKindOfClass:NSString.class] ? custom[@"asset"] : nil;
+            NSString *customName = [custom[@"name"] isKindOfClass:NSString.class] ? custom[@"name"] : @"";
+            if (!asset || ![asset hasPrefix:@"assets/"] || !DITSafeArchivePath(asset) || !entryData[asset] || !customName.length) {
+                if (error) *error = @"В пресете отсутствует файл пользовательского LUT.";
+                return nil;
+            }
+            NSString *text = [[NSString alloc] initWithData:entryData[asset] encoding:NSUTF8StringEncoding];
+            if (!text || !dit::parse_cube_lut(text.UTF8String).lut) {
+                if (error) *error = @"Пользовательский LUT в пресете повреждён или не поддерживается.";
+                return nil;
+            }
+            [customLutsParsed addObject:@{@"name": customName, @"text": text}];
+        }
+    }
+    id cellsObject = manifest[@"cells"];
+    if (![cellsObject isKindOfClass:NSArray.class] || [(NSArray *)cellsObject count] != 9) {
+        if (error) *error = @"Пресет должен содержать 9 ячеек.";
+        return nil;
+    }
+    NSMutableArray<NSDictionary *> *parsedCells = [NSMutableArray array];
+    for (id cellObject in (NSArray *)cellsObject) {
+        if (![cellObject isKindOfClass:NSDictionary.class]) { if (error) *error = @"Повреждена ячейка пресета."; return nil; }
+        NSDictionary *cell = cellObject;
+        double modeNumber = 0;
+        if (!DITPresetNumber(cell, @"mode", &modeNumber) || modeNumber < 0 || modeNumber > 6 ||
+            std::floor(modeNumber) != modeNumber) {
+            if (error) *error = @"Пресет содержит неизвестный инструмент.";
+            return nil;
+        }
+        NSMutableDictionary<NSString *, NSNumber *> *settings = DITDefaultCellSettings();
+        NSDictionary *sourceSettings = [cell[@"settings"] isKindOfClass:NSDictionary.class] ? cell[@"settings"] : @{};
+        for (NSString *key in settings.allKeys) settings[key] = DITPresetClampedSetting(key, sourceSettings[key], settings[key]);
+        id reference = cell[@"reference"];
+        NSString *refAsset = nil;
+        if (reference && reference != NSNull.null) {
+            if (![reference isKindOfClass:NSString.class] || !imageByAsset[reference]) {
+                if (error) *error = @"Ячейка ссылается на отсутствующий референс.";
+                return nil;
+            }
+            refAsset = reference;
+        }
+        NSDictionary *zoomSource = [cell[@"zoom"] isKindOfClass:NSDictionary.class] ? cell[@"zoom"] : @{};
+        double zoomEnabled = 0, zoomScale = 2.0, zoomX = 0, zoomY = 0;
+        DITPresetNumber(zoomSource, @"enabled", &zoomEnabled);
+        if (!DITPresetNumber(zoomSource, @"scale", &zoomScale)) zoomScale = 2.0;
+        if (!DITPresetNumber(zoomSource, @"offsetX", &zoomX)) zoomX = 0;
+        if (!DITPresetNumber(zoomSource, @"offsetY", &zoomY)) zoomY = 0;
+        [parsedCells addObject:@{
+            @"mode": @((NSInteger)modeNumber),
+            @"settings": [settings copy],
+            @"reference": refAsset ?: NSNull.null,
+            @"zoom": @{@"enabled": @(zoomEnabled != 0.0), @"scale": @(std::clamp(zoomScale, 1.25, 8.0)),
+                @"offsetX": @(std::clamp(zoomX, -20.0, 20.0)), @"offsetY": @(std::clamp(zoomY, -20.0, 20.0))}
+        }];
+    }
+    NSString *cameraID = @"";
+    id cameraObject = manifest[@"camera"];
+    if ([cameraObject isKindOfClass:NSDictionary.class] &&
+        [((NSDictionary *)cameraObject)[@"uniqueID"] isKindOfClass:NSString.class]) {
+        cameraID = ((NSDictionary *)cameraObject)[@"uniqueID"];
+    }
+    return @{
+        @"name": name,
+        @"windowFrame": [NSValue valueWithRect:NSMakeRect(wx, wy, ww, wh)],
+        @"columns": @((NSInteger)cols),
+        @"rows": @((NSInteger)rows),
+        @"rotation": @((NSInteger)rotation),
+        @"videoRange": @(range != 0.0),
+        @"lut": preparedLut ?: NSNull.null,
+        @"customLuts": customLutsParsed,
+        @"references": references,
+        @"imageByAsset": imageByAsset,
+        @"cells": parsedCells,
+        @"cameraID": cameraID
+    };
+}
+
+- (BOOL)applyPreparedPreset:(NSDictionary *)prepared error:(NSString **)error {
+    (void)error;
+    if (!prepared) return NO;
+    [self closeToolSettings];
+    if (self.presetsPopover) { [self.presetsPopover close]; self.presetsPopover = nil; }
+    if (self.referenceLibraryPopover) { [self.referenceLibraryPopover close]; self.referenceLibraryPopover = nil; }
+    [self endReferenceFeed];
     @synchronized(self) {
-        self.lutData = nil;
-        self.lutDimension = 0;
-        self.lutDomainMin = nil;
-        self.lutDomainMax = nil;
-        self.lutEnabled = NO;
+        [self.pendingReferenceCaptures removeAllObjects];
         ++self.lutGeneration;
     }
-    self.lutToggleButton.title = @"LUT выкл";
-    self.lutToggleButton.enabled = NO;
-    self.clearLutButton.enabled = NO;
+    NSRect frame = [prepared[@"windowFrame"] rectValue];
+    frame.size.width = MAX(760.0, MIN(frame.size.width, 10000.0));
+    frame.size.height = MAX(480.0, MIN(frame.size.height, 10000.0));
+    NSScreen *bestScreen = nil;
+    CGFloat bestArea = 0;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect visible = screen.visibleFrame;
+        NSRect intersection = NSIntersectionRect(frame, visible);
+        CGFloat area = intersection.size.width * intersection.size.height;
+        if (area > bestArea) { bestArea = area; bestScreen = screen; }
+    }
+    if (bestScreen) {
+        NSRect visible = bestScreen.visibleFrame;
+        frame.size.width = MIN(frame.size.width, visible.size.width);
+        frame.size.height = MIN(frame.size.height, visible.size.height);
+        frame.origin.x = MIN(MAX(frame.origin.x, NSMinX(visible)), NSMaxX(visible) - frame.size.width);
+        frame.origin.y = MIN(MAX(frame.origin.y, NSMinY(visible)), NSMaxY(visible) - frame.size.height);
+    } else if (NSScreen.mainScreen) {
+        NSRect visible = NSScreen.mainScreen.visibleFrame;
+        frame.size.width = MIN(frame.size.width, visible.size.width);
+        frame.size.height = MIN(frame.size.height, visible.size.height);
+        frame.origin.x = NSMidX(visible) - frame.size.width * 0.5;
+        frame.origin.y = NSMidY(visible) - frame.size.height * 0.5;
+    }
+    [self.window setFrame:frame display:YES];
+    const NSInteger columns = [prepared[@"columns"] integerValue];
+    const NSInteger rows = [prepared[@"rows"] integerValue];
+    self.layoutColumns = columns;
+    self.layoutRows = rows;
+    [self.layoutPicker selectItemAtIndex:DITLayoutPickerIndex(columns, rows)];
+    self.rotationDegrees = [prepared[@"rotation"] integerValue];
+    [self.rotationPicker selectItemAtIndex:self.rotationDegrees / 90];
+    self.videoRangeEnabled = [prepared[@"videoRange"] boolValue];
+    self.rangeModeButton.title = self.videoRangeEnabled ? @"Видео" : @"Полный";
+    for (NSDictionary *custom in prepared[@"customLuts"]) {
+        NSString *customName = custom[@"name"];
+        NSString *customText = custom[@"text"];
+        if (!customName.length || !customText.length) continue;
+        NSInteger existing = -1;
+        for (NSUInteger i = 0; i < self.customLuts.count; ++i) {
+            if ([self.customLuts[i][@"name"] isEqualToString:customName]) { existing = (NSInteger)i; break; }
+        }
+        if (existing >= 0) {
+            NSDictionary *old = self.customLuts[(NSUInteger)existing];
+            self.customLuts[(NSUInteger)existing] = @{@"id": old[@"id"], @"name": customName, @"text": customText};
+        } else {
+            [self.customLuts addObject:@{@"id": NSUUID.UUID.UUIDString, @"name": customName, @"text": customText}];
+        }
+    }
+    NSDictionary *lut = prepared[@"lut"];
+    NSInteger builtinLut = -1;
+    NSString *activeCustomID = nil;
+    @synchronized(self) {
+        if (lut && (id)lut != NSNull.null && [lut isKindOfClass:NSDictionary.class]) {
+            self.lutData = lut[@"cubeData"];
+            self.lutDimension = [lut[@"dimension"] unsignedIntValue];
+            self.lutDomainMin = lut[@"domainMin"];
+            self.lutDomainMax = lut[@"domainMax"];
+            self.lutSourceText = lut[@"text"];
+            self.lutSourceName = lut[@"name"];
+            builtinLut = [self embeddedLutIndexForName:lut[@"name"]];
+            self.lutIsCustom = builtinLut < 0;
+            self.lutEnabled = [lut[@"enabled"] boolValue];
+        } else {
+            self.lutData = nil;
+            self.lutDimension = 0;
+            self.lutDomainMin = nil;
+            self.lutDomainMax = nil;
+            self.lutSourceText = nil;
+            self.lutSourceName = nil;
+            self.lutIsCustom = NO;
+            self.lutEnabled = NO;
+        }
+    }
+    if (self.lutIsCustom && self.lutSourceName.length) {
+        NSInteger found = -1;
+        for (NSUInteger i = 0; i < self.customLuts.count; ++i) {
+            if ([self.customLuts[i][@"name"] isEqualToString:self.lutSourceName]) { found = (NSInteger)i; break; }
+        }
+        if (found < 0) {
+            activeCustomID = NSUUID.UUID.UUIDString;
+            [self.customLuts addObject:@{@"id": activeCustomID, @"name": self.lutSourceName,
+                @"text": self.lutSourceText ?: @""}];
+        } else {
+            activeCustomID = self.customLuts[(NSUInteger)found][@"id"];
+        }
+    }
+    self.currentCustomLutID = activeCustomID;
+    const BOOL hasLut = self.lutData != nil;
+    if (!hasLut || !self.lutEnabled) [self rebuildLutPickerSelectingOff:YES builtin:-1 customID:nil];
+    else if (builtinLut >= 0) [self rebuildLutPickerSelectingOff:NO builtin:builtinLut customID:nil];
+    else [self rebuildLutPickerSelectingOff:NO builtin:-1 customID:activeCustomID];
+    NSMutableDictionary<NSString *, NSImage *> *imageByAsset = [NSMutableDictionary dictionary];
+    for (NSDictionary *ref in prepared[@"references"]) {
+        NSString *asset = ref[@"asset"];
+        NSImage *image = ref[@"image"];
+        if (!asset || !image) continue;
+        imageByAsset[asset] = image;
+        NSString *key = [@"preset:" stringByAppendingString:asset];
+        NSInteger existing = -1;
+        for (NSUInteger i = 0; i < self.referenceLibrary.count; ++i) {
+            if ([self.referenceLibrary[i][@"key"] isEqualToString:key]) { existing = (NSInteger)i; break; }
+        }
+        NSImage *thumbnail = DITReferenceThumbnail(image, NSMakeSize(72.0, 54.0));
+        NSDictionary *entry = @{@"key": key, @"name": ref[@"name"] ?: @"Референс",
+            @"image": image, @"thumbnail": thumbnail ?: NSNull.null};
+        if (existing >= 0) self.referenceLibrary[(NSUInteger)existing] = entry;
+        else [self.referenceLibrary addObject:entry];
+    }
+    NSArray<NSDictionary *> *cells = prepared[@"cells"];
+    NSMutableArray<NSValue *> *normalizedOffsets = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 9; ++i) {
+        NSDictionary *cell = i < cells.count ? cells[i] : @{};
+        self.cellModes[i] = cell[@"mode"] ?: @0;
+        self.cellToolSettings[i] = [DITDefaultCellSettings() mutableCopy];
+        NSDictionary *settings = cell[@"settings"];
+        if ([settings isKindOfClass:NSDictionary.class]) {
+            for (NSString *key in settings.allKeys) {
+                if (self.cellToolSettings[i][key]) self.cellToolSettings[i][key] = settings[key];
+            }
+        }
+        id reference = cell[@"reference"] ?: NSNull.null;
+        if (reference != NSNull.null && [reference isKindOfClass:NSString.class] && imageByAsset[reference]) {
+            self.cellReferenceImages[i] = imageByAsset[reference];
+            self.cellReferenceKeys[i] = [@"preset:" stringByAppendingString:reference];
+        } else {
+            self.cellReferenceImages[i] = NSNull.null;
+            self.cellReferenceKeys[i] = NSNull.null;
+        }
+        NSDictionary *zoom = cell[@"zoom"] ? cell[@"zoom"] : @{};
+        self.cellZoomEnabled[i] = @([zoom[@"enabled"] boolValue]);
+        self.cellZoomScales[i] = @([zoom[@"scale"] doubleValue] > 0 ? [zoom[@"scale"] doubleValue] : 2.0);
+        self.cellZoomOffsets[i] = [NSValue valueWithPoint:NSZeroPoint];
+        [normalizedOffsets addObject:[NSValue valueWithPoint:NSMakePoint([zoom[@"offsetX"] doubleValue], [zoom[@"offsetY"] doubleValue])]];
+    }
     [self resetLatestCellImages];
-    for (NSUInteger index = 0; index < self.cells.count; ++index) [self updateCell:index];
-    self.statusLabel.stringValue = @"3D LUT отключён.";
+    [self buildGrid];
+    for (NSUInteger i = 0; i < 9 && i < self.cells.count; ++i) {
+        NSPoint norm = normalizedOffsets[i].pointValue;
+        CALayer *layer = self.cellImageLayers[i];
+        NSSize size = layer.bounds.size;
+        self.cellZoomOffsets[i] = [NSValue valueWithPoint:NSMakePoint(norm.x * MAX(1.0, size.width), norm.y * MAX(1.0, size.height))];
+        [self applyCellZoom:i];
+    }
+    NSString *cameraID = prepared[@"cameraID"];
+    if (cameraID.length) {
+        [self refreshDevices];
+        NSInteger match = -1;
+        for (NSInteger item = 1; item < self.devicePicker.numberOfItems; ++item) {
+            NSString *identifier = [self.devicePicker itemAtIndex:item].representedObject;
+            if ([identifier isEqualToString:cameraID]) { match = item; break; }
+        }
+        if (match >= 0) {
+            [self.devicePicker selectItemAtIndex:match];
+            [self deviceSelectionChanged:self.devicePicker];
+        }
+    }
+    self.currentPresetName = prepared[@"name"] ?: @"Текущая конфигурация";
+    return YES;
 }
 
 - (void)openReferenceButton:(NSButton *)sender { [self openReferenceForCell:(NSUInteger)MAX(0, sender.tag)]; }
@@ -1096,7 +2311,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
     const CGFloat width = 360.0, rowHeight = 66.0;
     const NSUInteger count = self.referenceLibrary.count;
     const CGFloat visibleRows = MIN((CGFloat)MAX(1, (NSInteger)count), 6.0);
-    const CGFloat height = count ? visibleRows * rowHeight + 8.0 : 56.0;
+    const CGFloat height = count ? visibleRows * rowHeight + 20.0 : 56.0;
     NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     if (count == 0) {
         NSTextField *empty = [NSTextField labelWithString:@"Пока пусто — загрузите или перетащите изображение"];
@@ -1105,7 +2320,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
         empty.textColor = NSColor.secondaryLabelColor;
         [content addSubview:empty];
     } else {
-        const CGFloat documentHeight = count * rowHeight + 8.0;
+        const CGFloat documentHeight = count * rowHeight + 20.0;
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:content.bounds];
         scroll.drawsBackground = NO;
         scroll.hasVerticalScroller = YES;
@@ -1114,7 +2329,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
         DITFlippedView *document = [[DITFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, documentHeight)];
         for (NSUInteger i = 0; i < count; ++i) {
             NSDictionary *entry = self.referenceLibrary[i];
-            DITReferenceRowButton *row = [[DITReferenceRowButton alloc] initWithFrame:NSMakeRect(8, 4 + i * rowHeight, width - 16, rowHeight - 6)];
+            DITReferenceRowButton *row = [[DITReferenceRowButton alloc] initWithFrame:NSMakeRect(10, 12 + i * rowHeight, width - 20, rowHeight - 6)];
             row.bordered = NO;
             row.title = @"";
             row.tag = (NSInteger)i;
@@ -1362,8 +2577,9 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
         }
     }
     if (!hadReference) return;
-    [self resetLatestCellImages];
-    for (NSUInteger i = 0; i < self.cells.count; ++i) [self updateCell:i];
+    /* Keep the last rendered images on screen until the next live frame replaces
+       them: clearing the caches here produced a visible black flash on release. */
+    self.lastScopeUpdate = 0;
 }
 
 - (void)cell:(NSUInteger)index pressBeganAtPoint:(NSPoint)point {
@@ -1851,6 +3067,7 @@ static NSImage *DITReferenceThumbnail(NSImage *image, NSSize size) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [self saveLastSession];
     [self.deviceRefreshTimer invalidate];
     self.deviceRefreshTimer = nil;
     [self stopPreview];

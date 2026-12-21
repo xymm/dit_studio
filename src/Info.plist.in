@@ -5,21 +5,23 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>DIT Studio Prototype</string>
+    <string>DIT Studio</string>
     <key>CFBundleExecutable</key>
-    <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+    <string>dit_macos_probe</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>studio.dit.prototype</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>DIT Studio Prototype</string>
+    <string>DIT Studio</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>@DIT_VERSION_SHORT@</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>@DIT_BUILD_NUMBER@</string>
     <key>NSCameraUsageDescription</key>
     <string>DIT Studio uses the selected camera to display a live preview and test video capture.</string>
 </dict>

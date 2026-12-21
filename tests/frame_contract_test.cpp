@@ -1,11 +1,16 @@
+#include "embedded_luts.hpp"
 #include "frame_contract.hpp"
 #include "lut_cube.hpp"
 #include "scope_tools.hpp"
+#include "zip_archive.hpp"
+#include "dit_version.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string_view>
 
@@ -114,6 +119,43 @@ int main() {
         "incomplete 3D LUT is rejected");
     require(!dit::parse_cube_lut("LUT_1D_SIZE 2\n").lut, "1D LUT is rejected");
     require(!dit::parse_cube_lut("LUT_3D_SIZE 66\n").lut, "oversized 3D LUT is rejected");
+    require(dit::embedded_lut_count() >= 2, "LUTs/ are embedded at build time");
+    for (std::size_t i = 0; i < dit::embedded_lut_count(); ++i) {
+        const dit::EmbeddedLut &embedded = dit::embedded_luts()[i];
+        require(embedded.name && embedded.fileName && !embedded.text.empty(), "embedded LUT has metadata");
+        require(dit::parse_cube_lut(std::string(embedded.text)).lut.has_value(), "embedded LUT parses");
+    }
+
+    const std::filesystem::path zip_path = std::filesystem::temp_directory_path() / "dit_studio_test_preset.zip";
+    std::string zip_error;
+    const std::vector<dit::ZipEntry> zip_input{{"preset.json", {'{', '}', '\n'}},
+        {"assets/data.bin", {0, 1, 2, 3, 250, 251, 252}} };
+    require(dit::write_zip(zip_path.string(), zip_input, zip_error), "ZIP archive writes");
+    std::vector<dit::ZipEntry> zip_output;
+    require(dit::read_zip(zip_path.string(), zip_output, zip_error), "ZIP archive reads back");
+    require(zip_output.size() == 2 && zip_output[0].name == "preset.json" &&
+        zip_output[1].name == "assets/data.bin" && zip_output[1].data == zip_input[1].data, "ZIP round-trip preserves entries");
+    std::vector<std::uint8_t> single;
+    require(dit::read_zip_entry(zip_path.string(), "preset.json", single, zip_error) &&
+        single == zip_input[0].data, "single ZIP entry can be read by name");
+    {
+        std::ofstream corrupt(zip_path, std::ios::binary | std::ios::trunc);
+        corrupt << "not a zip";
+    }
+    require(!dit::read_zip(zip_path.string(), zip_output, zip_error), "corrupt ZIP is rejected");
+    std::error_code ignored;
+    std::filesystem::remove(zip_path, ignored);
+
+    {
+        const std::string_view version(dit::app_version());
+        const std::string_view build(dit::app_build_number());
+        const std::string_view display(dit::app_version_display());
+        require(version.find('.') != std::string_view::npos, "manual version is non-empty SemVer");
+        require(!build.empty() && std::all_of(build.begin(), build.end(), [](char c) { return c >= '0' && c <= '9'; }),
+            "build number is digits");
+        require(display.find(version) != std::string_view::npos && display.find(build) != std::string_view::npos,
+            "display version contains version and build number");
+    }
 
     require(dit::signal_label(dit::SignalState::no_device) == "No device", "no-device label");
     require(dit::signal_label(dit::SignalState::live) == "Live", "live label");

@@ -1,0 +1,7 @@
+#include "dit_version.hpp"
+
+namespace dit {
+const char *app_version() { return "@DIT_VERSION_SHORT@"; }
+const char *app_build_number() { return "@DIT_BUILD_NUMBER@"; }
+const char *app_version_display() { return "@DIT_VERSION_DISPLAY@"; }
+}
