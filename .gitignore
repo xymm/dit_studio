@@ -1,0 +1,28 @@
+# macOS / Windows
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Out-of-source CMake builds and local configuration
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+/CMakeUserPresets.json
+/compile_commands.json
+/.cache/clangd/
+
+# Xcode / Visual Studio user state and diagnostics
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dSYM/
+*.xcresult/
+.vs/
+*.suo
+*.vcxproj.user
+
+# Local captures and machine-specific settings; keep test fixtures tracked
+/local/
+.env
+.env.local
