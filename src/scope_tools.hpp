@@ -15,11 +15,13 @@ inline constexpr std::uint32_t parade_width = parade_panel_width * 3;
 // vectorscope using the OBS reference's Rec.709 U/V mapping and overlays.
 [[nodiscard]] std::vector<std::uint8_t> build_vectorscope(
     std::span<const std::uint8_t> bgra, std::uint32_t width, std::uint32_t height,
-    std::uint32_t row_bytes, float skin_hue_degrees = 19.0f);
+    std::uint32_t row_bytes, float skin_hue_degrees = 19.0f,
+    float data_brightness = 2.0f, float grid_brightness = 0.43f, float zoom = 1.0f);
 
 // Three-channel RGB parade matching the OBS reference's fixed SDR defaults.
 [[nodiscard]] std::vector<std::uint8_t> build_rgb_parade(
     std::span<const std::uint8_t> bgra, std::uint32_t width, std::uint32_t height,
-    std::uint32_t row_bytes, float gamma = 2.2f);
+    std::uint32_t row_bytes, float gamma = 3.0f,
+    float data_brightness = 2.0f, float grid_brightness = 0.59f);
 
 } // namespace dit
