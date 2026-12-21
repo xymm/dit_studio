@@ -8,6 +8,24 @@
 
 Начните с [AGENTS.md](AGENTS.md) и [текущего шага](docs/now.md). Предложения, принятые решения и причины отказа от альтернатив — в [журнале решений](docs/decisions.md).
 
+## Сборка прототипа
+
+Требуются CMake 3.25+ и Apple Clang. Сборка и тесты:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure --no-tests=error
+```
+
+На macOS собирается также минимальное AppKit-приложение проверки Objective-C++:
+
+```sh
+open build/dit_macos_probe.app
+```
+
+Это только проверка сборочной цепочки, не приложение мониторинга и не проверка камеры. Текущее состояние — [docs/now.md](docs/now.md).
+
 ## Документы
 
 - [Функциональное ТЗ](docs/specification.md) — интерфейс, сигнал, лейауты, скоупы, стилы и приёмка.
